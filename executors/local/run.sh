@@ -43,6 +43,7 @@ local_model_name() {
   case "$1" in
     qwen35-9b) printf '%s' "qwen3.5:9b" ;;
     qwen3-8b)  printf '%s' "qwen3:8b" ;;
+    qwen3-14b) printf '%s' "qwen3:14b-ctx2k" ;;  # 技术储备：高质量短推理（ctx 2048 限制）
     *)         printf '%s' "$1" ;;
   esac
 }

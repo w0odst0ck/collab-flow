@@ -21,6 +21,8 @@ invoke:
   # wrapper env 契约(wrapper.sh 内部读取,flow-core 只透传 --timeout/--model):
   #   OLLAMA_URL        ollama API 基址,默认 http://127.0.0.1:11434
   #   OLLAMA_MODEL      默认 ollama 模型名覆盖(qwen35-9b 的映射)
+  # 模型注册表(run.sh local_model_name): qwen35-9b→qwen3.5:9b(默认) | qwen3-8b→qwen3:8b
+  #   | qwen3-14b→qwen3:14b-ctx2k(2026-09-04 技术储备:高质量短推理,ctx 2048 限制,非默认)
   #   LOCAL_CURL_BIN    curl 可执行覆盖(测试注入假 curl,零真实调用)
 input:
   taskbook: file
