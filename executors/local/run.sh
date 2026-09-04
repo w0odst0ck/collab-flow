@@ -103,6 +103,9 @@ body = {
     "messages": [{"role": "user", "content": open(tb_file, encoding="utf-8").read()}],
     # think 是 ollama 顶层参数（Qwen3 思考模式开关），放 options 内不生效（2026-08-26 实测 5.75 t/s）
     "think": think == "true",
+    # stream=false: 单 JSON 返回（ollama 默认 NDJSON 流式，run.sh 用 json.load 解析会 __BAD_JSON__，
+    #   2026-08-29 记录的 think 流式解析 bug，09-04 实测撞上修复）
+    "stream": False,
     "options": {"num_predict": 4096, "num_ctx": 8192},
     "keep_alive": "30m",
 }
