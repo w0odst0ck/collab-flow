@@ -1,0 +1,97 @@
+# CFAP P2-A 交付报告：OpenMA Adapter（真实运行环境接入）
+
+## 1. 新增 / 改动文件清单
+
+| 路径 | 行数 | 说明 |
+|---|---|---|
+| `cfap/openma_adapter.py` | 873（新增） | `OpenMAAdapter(RuntimeAdapter)`、`UrllibTransport`、`OpenMARuntimeCapabilities` |
+| `cfap/repo/agent_sessions.py` | 108（新增） | `insert_agent_session` / `get_agent_session_by_execution` / `get_agent_session_by_runtime_session_id` |
+| `cfap/errors.py` | 74 → 97（+23） | 新增 `RuntimeUnavailable`（13001）、`RuntimeRequestFailed`（13002，带 `status_code`/`details`） |
+| `cfap/dispatcher.py` | 1450 → 1516（+66） | 接入 `--adapter openma` 及 `--openma-url/-agent/-env`；`_build_start_request` 带上 `runtime_execution_id` 和 `runtime_session_id`；`_start_execution` 成功记录执行 ID 后写入 `agent_sessions`；新增 `_build_adapter` |
+| `tests/test_cfap_openma_adapter.py` | 994（新增） | 65 条测试（使用 fake transport，不联网；其中包含 Dispatcher 真实数据库集成测试） |
+| `tests/test_cfap_dispatcher.py` | 1189 → 1268（+79） | 7 条 CLI 和 adapter 构造测试 |
+
+未改动：`scripts/`、既有非 CFAP 测试、`001_init.sql`、其它 cfap 模块。未引入新依赖（使用 `urllib.request`）。未 commit/push。
+
+## 2. 测试结果
+
+```
+$ ~/venvs/cfap/bin/python -m unittest discover tests -p "test_cfap_*.py" -q
+Ran 312 tests in 8.167s
+OK
+```
+
+- 基线 240 条全部通过，新增 72 条全部通过（`test_cfap_openma_adapter.py` 65 条，`test_cfap_dispatcher.py` +7 条）。
+- 所有测试通过 fake transport 驱动，不联网（只有 Dispatcher 真实数据库集成测试访问本地 PostgreSQL，adapter 仍使用 fake）。
+- `ruff check` 对改动文件：All checks passed。
+
+## 3. 真实数据库端到端演练输出
+
+环境：OpenMA `http://localhost:8787`（`health_check: True`），agent `agent_P2jXKAhrt0MwxwGdg2yb9`（p0-tool），env `env_Nz5bcrx8sPIcNjJT10Fj0`；CFAP agent、model、executor 使用库中已有启用记录；`owner_id="p2-drill"`。
+
+主演练（任务创建 → 提交 → 调用 `dispatch_once` → 轮询）：
+```
+health_check: True
+created task: CFAP-TASK-005242 8f2b6684-e82e-49ad-943f-f60bac9c5418 draft
+submitted task: CFAP-TASK-005242 queued
+round 1: claimed=1 started=1 completed=1 failed=0 timed_out=0 reconciled=0
+  execution: CFAP-EXEC-003324 running runtime_execution_id= session_LD39S9h7L9M08khJIgx_M
+[  20s] ... task=running exec=running
+[  40s] claimed=0 started=0 completed=1 ... task=completed exec=completed
+============================================================
+task_code: CFAP-TASK-005242
+task.status: completed
+execution: CFAP-EXEC-003324 completed
+runtime_execution_id: session_LD39S9h7L9M08khJIgx_M
+output: {"text": "收到", "content": [{"text": "收到", "type": "text"}],
+         "message_event_id": "sevt-wiqbdnikylnhyi68",
+         "runtime_session_id": "session_LD39S9h7L9M08khJIgx_M"}
+agent_session mapping: ('session_LD39S9h7L9M08khJIgx_M', 'active',
+                        UUID('5528cdbc-6b9d-4b10-b2a4-a75c521e2ec5'), 'openma')
+usage: {"input_tokens": 1631, "output_tokens": 135, "usage_source": "runtime_reported"}
+event count: 8 types: ['user.message','session.status_running','span.model_request_start',
+ 'agent.thinking','agent.message','span.model_request_end','session.usage','session.status_idle']
+```
+（`round 1` 的 `completed=1` 是上一次演练被中断后遗留的 `CFAP-TASK-005241`：新 Dispatcher 启动后首轮对账将其识别为 running，并通过 `adapter.get_execution` 直接落 completed——顺带验证了进程重启后的孤儿对账。该任务同样 `completed`，output「收到」，session `session_83yvIrrnFWo59Q-fUJOxK`。）
+
+取消能力演练（`p2-drill-cancel-014ac5c0`）：
+```
+task: CFAP-TASK-005243 queued  →  execution CFAP-EXEC-003325 running (session_o-vyiSLvPvI7XaYlxlGQL)
+session before cancel: running
+cancel result: {"status": "cancel_requested", "interrupt_accepted": true}
+cancel response: {"data":[{"id":"sevt_JRWUB1TSafzR00_l0mb5u","processed_at":null,"type":"user.interrupt"}]}
+[  7s] session.status=idle events=[...,'span.model_request_start','user.interrupt',
+        'span.model_request_end','session.usage','session.status_idle']
+```
+`span.model_request_end` 的 usage 为 0/0，在 4 秒内结束（正常推理 30s+ 且本轮 2 分钟），说明正在进行的模型请求被实际中止。**发现**：OpenMA 中断后 session 仍为 `idle` + `stop_reason=end_turn` 且无 `agent.message`，原判定会误判为 completed（005243 当时落库为 completed/output=null）。已按真实数据修正判定（最新 `user.interrupt` 晚于最后一条 `agent.message` 或没有 message → `cancelled / OPENMA_INTERRUPTED`），并已对真实 session 复核：`session_o-vyiSLvPvI7XaYlxlGQL` 现推导为 `{"status":"cancelled","error_code":"OPENMA_INTERRUPTED"}`，`session_LD39...` 仍为 completed/「收到」。
+
+演练 task 均保留在库中（`p2-drill-*`，未删除）。
+
+## 4. CFAP-05 §5.2 P2 checklist 逐项对照
+
+| 项 | 状态 | 说明 |
+|---|---|---|
+| 定义 RuntimeAdapter 抽象接口 | ✅（P1-B 已交付，未改） | `cfap/runtime_adapter.py` |
+| 实现 OpenMA Adapter | ✅ | `cfap/openma_adapter.py`，实现 6 个必须方法，并实现 `list_events` 和 `get_usage` 两个可选方法 |
+| 实现 Runtime 健康检查 | ✅ | `health_check()`: `GET /health`，超时、异常、非 ok 返回 False；CLI `--adapter openma --health-check` 实测 OK |
+| 实现 Session 创建 | ✅ | `POST /v1/sessions`，`agent` + `environment_id` + `metadata`，先按 metadata 查已有 session 复用 |
+| 实现 Execution 提交 | ✅ | `POST /v1/sessions/{sid}/events` 发 `user.message`，带 `Idempotency-Key` |
+| 实现 Execution 查询 | ✅ | `get_execution` = `GET session` + `GET events?order=desc&limit=50`，推导 running/completed/failed/cancelled |
+| 实现 Execution 取消 | ✅（实测） | `POST user.interrupt` 事件；真实数据库演练中确认能中止正在进行的 turn（见 §3） |
+| 实现事件查询或订阅 | ✅ 查询 / ❌ 订阅 | `list_events`（分页 cursor 对应 `page`）。SSE `/events/stream` 未实现（P0 已证可用，P2-B 按需补） |
+| 实现错误转换 | ✅ | urllib/网络/超时 → `RuntimeUnavailable`；HTTP 4xx/5xx 与非预期结构 → `RuntimeRequestFailed(status_code, details)`；`health_check` 吞异常返回 False；`cancel_execution` 失败返回错误 dict |
+| 实现 ID 映射 | ✅ | `runtime_execution_id := runtime_session_id := OpenMA session id`；`agent_sessions` repo + Dispatcher 在 start 成功后写入（幂等，`ON CONFLICT (runtime_session_id)`） |
+| 实现能力探测 | ✅ | `capabilities()` 固定 10 字段，取值见下 |
+
+附：`5.3 执行链路打通` —— Task→submit→Dispatcher→Adapter→OpenMA→对账→Execution/Task completed 已真实运行通过；链路中的 Budget Guard / Model Router / Event Worker / Cost Manager 属 P2-B/P3/P4，本段未做。`5.5 幂等与故障` —— 单测覆盖请求超时、HTTP 错误、响应丢失复用 session 且同 `Idempotency-Key`；P1 既有幂等/崩溃恢复测试保持通过。Event Worker 崩溃、OpenMA 执行中重启两项不属 P2-A（前者的组件不存在，后者是 P0 结论，未重测）。`5.6 P2 验收` —— 真实数据库演练覆盖「创建→分发→真实执行→结果回写→Execution/Task 状态同步→事件可查→完成」；失败路径由单测+Dispatcher 集成测试覆盖；取消按实际能力处理；重复提交不产生重复执行（metadata 复用 + Idempotency-Key）。
+
+## 5. 偏差与取舍
+
+1. **runtime_execution_id 用什么值**：直接用 OpenMA session id（一 execution 一 session）。`runtime_execution_id` 与 `runtime_session_id` 同值；`agent_sessions.execution_id → runtime_session_id` 入库，`get_execution` 等 6 方法均以该 id 为入参，Dispatcher 只认返回的 `status`，无需改动 `_apply_runtime_result`。
+2. **幂等怎么查已有 session**：`create_session` 先 `GET /v1/sessions?limit=100&include_archived=true&order=desc` 扫第一页，按 `metadata.cfap_execution_id` 匹配复用；找不到才 `POST /v1/sessions` 并把 `cfap_execution_id`/`cfap_task_id` 写进 metadata。仅扫一页是任务书允许的简化（session 多时可能漏匹配，会新建；不影响正确性）。`start_execution` 的 `user.message` 依赖 OpenMA 支持 `Idempotency-Key`（源码 `routes/session-events.ts` 已核实，同一键相同输入返回原事件不重复派发），不额外预查事件。
+3. **start_execution 与 create_session 的关系**：Dispatcher 现有流程只调 `start_execution`（不调 `create_session`），因此 adapter 在 `start_execution` 内按「request 的 `runtime_session_id`/`runtime_execution_id` → 内部 `{execution_id: session_id}` 缓存 → 现场 `create_session`」取 session；同时 Dispatcher `_build_start_request` 补充带上 `runtime_execution_id`，重试/对账时可直接复用已落库的绑定。
+4. **cancel 是否实测**：实测。真实数据库演练对运行中 session 发 `user.interrupt`，返回 200 且 `span.model_request_end` 0 tokens、4 秒内结束，确认中止生效，故 `execution_cancel=True`。但 OpenMA 没有 `cancelled` 终止状态（中断后仍是 `idle` + `end_turn`），适配器新增「最新 `user.interrupt` 晚于最后一条 `agent.message`（或无 message）→ cancelled」规则；仅扫描最新 50 条事件，对超长历史 session 的事件回溯有截断风险（已记录，后续可改为按 `types[]=user.interrupt` 精确查询）。注意 `capabilities()` 初始版本在取消演练前为 False，演练验证后才置 True。
+5. **capabilities 取值依据**：`session_create / execution_submit / execution_query / event_polling / event_stream / usage_reporting = True`（P0 实测及本段真实数据库演练都通过）；`execution_cancel = True`（见上）；`execution_resume = False`（P0：lease 丢失后整 turn 重跑，非断点续）；`workspace_persistence = None`（P0 未测文件工具/工作区）；`sandbox_support = True`（P0 opensandbox+docker 跑通；本段未重测沙箱隔离细节）。字段名严格对齐 CFAP-03 §5.4 的 10 个。
+6. **session 错误状态语义**：`idle` + `stop_reason=retries_exhausted/budget_reached/其它` 与 `session.error(retry_status=exhausted)` → failed（`OPENMA_SESSION_ERROR` / `OPENMA_BUDGET_REACHED` / `OPENMA_STOP_REASON_*`）；`terminated` 有 `user.interrupt` → cancelled，否则 failed；`idle` 无任何收尾事件或未知 session 状态 → 保守返回 running，由 Dispatcher 既有超时兜底；session 404 → failed(`OPENMA_SESSION_NOT_FOUND`) 而不是抛异常，避免无限等。
+7. **业务语义变更**：取消场景下 `get_execution` 现在返回 `cancelled`，Dispatcher 既有逻辑会把 Execution 标 failed 且 `error_code=RUNTIME_CANCELLED`（未改状态机）。任务取消入口（TaskManager.cancel_task → adapter.cancel_execution）未接线，不在 P2-A 范围。
+8. **其他说明**：为让演练脚本走「独立运行」提交路径，脚本在预读 fixture 后显式 commit 让连接回 IDLE（否则 Dispatcher 会把外层隐式事务当成测试事务而不提交——这是演练脚本细节，不影响 cfap 代码）。`CFAP-TASK-005243`（取消演练首跑）落库为 completed/output=null，是修正前判定规则的痕迹，保留在库中；修正后同一真实 session 已复核为 cancelled。

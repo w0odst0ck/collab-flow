@@ -1,0 +1,32 @@
+3 条全部修复，测试套件从 312 条增加到 320 条，并且全部通过。
+
+## 1. 逐条对账表
+
+| 编号 | 级别 | 状态 | 修法 |
+|---|---|---|---|
+| **H-6** | HIGH | ✅ 已修 | `cfap/dispatcher.py` 的 `_record_agent_session` 现在把映射 INSERT 包进 `with db.transaction(self.conn):`（该连接已有事务时，它会建立 SAVEPOINT；只有这条语句失败时才回滚到保存点），不再把整轮隐式事务变成 aborted。发生异常时不再用 `pass` 静默忽略，而是通过 `logging.getLogger(__name__)` 输出一条 WARNING 日志（记录 task_id、execution_id 和 runtime_execution_id，并带上 `exc_info=True`）。这样后续 `self.tasks.transition_task(...)` 不会再遇到 `InFailedSqlTransaction`，`submitted -> running` 状态转换和 `runtime_execution_id` 都能正常写入数据库。 |
+| **M-4** | MEDIUM | ✅ 已修 | `cfap/openma_adapter.py` 的 `get_usage()`：`get_session()` 返回 `status == "not_found"` 时，直接返回零用量、来源为 `unknown` 的 dict，并且不再请求事件接口；同时为 `_fetch_events_desc` 外层的 `RuntimeRequestFailed` 增加状态码为 404 的 guard，同样降级为 `{"input_tokens": 0, "output_tokens": 0, "cached_input_tokens": 0, "usage_source": "unknown"}`；非 404（如 500）仍继续抛出。 |
+| **M-5** | MEDIUM | ✅ 已修 | `cfap/openma_adapter.py` 的 `_derive_result`：先找出最新的 `user.message`，再按它把事件流划分为本 turn 事件（`events[:turn_start]`，倒序列表里即比它更新的事件）。`last_idle` 只从本 turn 事件中查找，如果找不到，就按 running 返回；`message_event` 只从本 turn 事件中取（仅取比最新 `user.message` 更新的 `agent.message`），`user.interrupt` 的比较也限定在本 turn 事件内。事件流里完全没有 `user.message` 时，保持原有行为，避免对 P0 固定回放旧事件造成误判。 |
+
+新增测试（共 8 条）：
+
+- `tests/test_cfap_dispatcher.py` 中，`DispatcherAgentSessionMappingTests` 有 2 条：一条模拟真实的 DB 层错误（`SELECT 1 / 0`）并按 SAVEPOINT 回滚，断言任务转为 running、Execution 转为 running 且 `runtime_execution_id` 已写入，映射没有写入，并产生 WARNING 日志；另一条是 ValidationError 触发告警。
+- `tests/test_cfap_openma_adapter.py` 中：M-5 有 3 条（旧 idle 落在新 `user.message` 之前时返回 running；`agent.message` 只取本 turn 的；本 turn 正常 completed）；M-4 有 3 条（session 404、events 404、events 500 仍继续抛出）。
+
+## 2. 测试结果
+
+```
+~/venvs/cfap/bin/python -m unittest discover tests -p "test_cfap_*.py" -q
+Ran 320 tests in 8.157s
+OK
+```
+
+基线 312 条全部通过，新增 8 条，共 320 条全部通过；没有失败，测试不联网。
+
+## 3. 有取舍的地方
+
+1. **M-5 在缺少 `user.message` 时的回退**：任务书要求「要求 `last_idle` 比最新 `user.message` 新，否则按 running」。但现有 312 条基线里有多个用例（以及 `test_reconcile_completes_task_with_openma_output` 集成用例）事件流不含 `user.message`；如果无条件按 running 处理，会把它们全部判为 running，破坏基线。因此约定：**事件流中没有 `user.message` 时视为无法关联 turn，保持原有行为（不回归）；只要存在 `user.message`，就严格只认比它更新的事件**。真正复用 session 的路径必然有 `user.message`，H-6/M-5 描述的窗口场景已被覆盖。
+2. **`user.interrupt` 也一并限制在本 turn 内**：findings 只点了 `last_idle` 和 `message_event`，但如果不限制，复用前一个被中断 turn 的 session 时，旧 `user.interrupt` 会误判新 turn 为 cancelled，所以我做了最小同步收敛（现有中断相关用例仍全部通过）。
+3. **可观察性采用 logging 而不是写事件表**：`cfap` 目前没有引入 logging 配置，用 `logging.getLogger("cfap.dispatcher").warning(..., exc_info=True)` 不引入新依赖，且默认会走 stderr 的 lastResort handler；写 `task_events` 会在 DB 不稳定（正是 H-6 的故障场景）时再增加一次写入风险，所以没有采用。
+4. **`get_usage` 只对 404 降级**：500 等真实服务端错误仍向上抛出（基类约定之外的故障不应被静默当成零用量），并用测试固定这一行为。
+5. 只改动 `cfap/openma_adapter.py`、`cfap/dispatcher.py` 和两个 `tests/test_cfap_*.py`；未动 `scripts/`、`001_init.sql`、非 cfap 测试，未 commit/push。
