@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import dataclasses
+import logging
 import os
 import signal
 import sys
@@ -49,6 +50,8 @@ from .errors import (
 from .execution_manager import ExecutionManager
 from .lease_manager import LeaseManager
 from .models import Execution, Task, TaskLease
+from .openma_adapter import OpenMAAdapter
+from .repo import agent_sessions as agent_sessions_repo
 from .repo import events as events_repo
 from .repo import executions as executions_repo
 from .repo import leases as leases_repo
@@ -80,6 +83,8 @@ _CONCURRENCY_TASK_STATUSES: tuple[str, ...] = ("dispatching", "running")
 _RUNTIME_UNAVAILABLE = object()
 
 ENV_PREFIX = "CFAP_DISPATCHER_"
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -1115,6 +1120,41 @@ class Dispatcher:
                     dispatched, execution, token, result, orphan=False
                 )
 
+    def _record_agent_session(
+        self, task: Task, execution: Execution, runtime_execution_id: str
+    ) -> None:
+        """写入 agent_sessions 映射（CFAP-02 §3.4）。
+
+        P2 起 OpenMA 的 `runtime_execution_id` 就是 OpenMA session id；映射是辅助
+        记录，写失败不覆盖「runtime 已启动」这一事实（runtime_execution_id 已在
+        executions 表落库，下一轮对账/重试不依赖它）。
+
+        H-6：写入包在 savepoint（`db.transaction`）里，DB 层失败只回滚这条语句，
+        不会把整轮隐式事务打成 aborted（否则后续 transition_task 会抛
+        InFailedSqlTransaction 并回滚 `submitted -> running`）。失败改为 logger 告警，
+        不再静默 pass。
+        """
+        try:
+            with db.transaction(self.conn):
+                agent_sessions_repo.insert_agent_session(
+                    self.conn,
+                    task_id=task.id,
+                    execution_id=execution.id,
+                    agent_id=execution.agent_id,
+                    runtime_session_id=runtime_execution_id,
+                    session_status="active",
+                    session_type=execution.runtime_type,
+                )
+        except Exception:  # 映射失败不影响调度主链路
+            logger.warning(
+                "写入 agent_sessions 映射失败（已回滚 savepoint，不影响调度主链路）: "
+                "task_id=%s execution_id=%s runtime_execution_id=%s",
+                task.id,
+                execution.id,
+                runtime_execution_id,
+                exc_info=True,
+            )
+
     def _build_start_request(self, task: Task, execution: Execution) -> dict:
         return {
             "task_id": str(task.id),
@@ -1124,6 +1164,10 @@ class Dispatcher:
             "execution_no": execution.execution_no,
             "idempotency_key": execution.idempotency_key,
             "runtime_type": execution.runtime_type,
+            # 已落库的 runtime 绑定（P2：OpenMA 用 session id 作 runtime_execution_id；
+            # 重试/对账时 Adapter 可据此直接复用已有 session，不再新建）
+            "runtime_execution_id": execution.runtime_execution_id,
+            "runtime_session_id": execution.runtime_execution_id,
             "agent_id": str(execution.agent_id) if execution.agent_id else None,
             "model_id": str(execution.model_id) if execution.model_id else None,
             "executor_id": str(execution.executor_id) if execution.executor_id else None,
@@ -1248,6 +1292,9 @@ class Dispatcher:
             except (InvalidTransition, LeaseLost):
                 running = executions_repo.get(self.conn, execution.id) or execution
 
+        # CFAP-02 §3.4：记 Execution -> Runtime Session 映射（P2）；失败不影响已启动的执行
+        self._record_agent_session(task, execution, runtime_execution_id)
+
         try:
             self.tasks.transition_task(
                 task.id,
@@ -1327,7 +1374,26 @@ def _build_parser() -> argparse.ArgumentParser:
         "--health-check", action="store_true", help="调用 adapter.health_check() 并退出"
     )
     parser.add_argument("--owner-id", default=None, help="Dispatcher 实例标识（默认随机）")
-    parser.add_argument("--adapter", choices=["stub"], default="stub", help="Runtime adapter（P1 仅 stub）")
+    parser.add_argument(
+        "--adapter",
+        choices=["stub", "openma"],
+        default="stub",
+        help="Runtime adapter：stub（内存假执行器，默认）/ openma（真 OpenMA）",
+    )
+    # OpenMA adapter 参数
+    parser.add_argument(
+        "--openma-url",
+        default=None,
+        help="OpenMA base URL（默认取环境变量 CFAP_OPENMA_URL，否则 http://localhost:8787）",
+    )
+    parser.add_argument(
+        "--openma-agent", default=None, help="默认 OpenMA agent id（execution_config.openma_agent 优先）"
+    )
+    parser.add_argument(
+        "--openma-env",
+        default=None,
+        help="默认 OpenMA environment id（execution_config.environment_id 优先）",
+    )
     parser.add_argument("--poll", type=float, default=None, help="轮询间隔秒（默认 1.0）")
     parser.add_argument("--max-concurrency", type=int, default=None, help="全局并发上限（默认 2）")
     parser.add_argument(
@@ -1392,14 +1458,30 @@ def _build_config(args: argparse.Namespace) -> DispatcherConfig:
     return dataclasses.replace(config, **overrides) if overrides else config
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = _build_parser().parse_args(argv)
-    adapter = StubRuntimeAdapter(
+def _build_adapter(args: argparse.Namespace) -> RuntimeAdapter:
+    """按 `--adapter` 构造 Runtime adapter（默认 stub，保持 P1 行为）。"""
+    if getattr(args, "adapter", "stub") == "openma":
+        base_url = (
+            getattr(args, "openma_url", None)
+            or os.environ.get("CFAP_OPENMA_URL")
+            or "http://localhost:8787"
+        )
+        return OpenMAAdapter(
+            base_url,
+            default_agent_id=getattr(args, "openma_agent", None),
+            default_environment_id=getattr(args, "openma_env", None),
+        )
+    return StubRuntimeAdapter(
         auto_complete_after_s=args.stub_auto_complete_after,
         pending_forever=args.stub_pending_forever,
         fail_next=args.stub_fail_next,
         raise_on_start=args.stub_raise_on_start,
     )
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    adapter = _build_adapter(args)
 
     if args.health_check:
         healthy = bool(adapter.health_check())

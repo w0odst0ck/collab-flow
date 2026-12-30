@@ -29,9 +29,13 @@ from cfap.dispatcher import (
     Dispatcher,
     DispatcherConfig,
     DispatchResult,
+    _build_adapter,
+    _build_parser,
     main,
 )
 from cfap.errors import LeaseLost, ValidationError
+from cfap.openma_adapter import OpenMAAdapter
+from cfap.repo import agent_sessions as agent_sessions_repo
 from cfap.repo import executions as executions_repo
 from cfap.repo import tasks as tasks_repo
 from cfap.runtime_adapter import StubRuntimeAdapter
@@ -438,6 +442,58 @@ class DispatcherClaimTests(DispatcherTestBase):
         self.assertEqual(len(result.started), len(tasks))
         # 3 次来自 ExecutionManager.create_execution，Dispatcher 侧仅 1 次
         self.assertEqual(get_agent_mock.call_count, len(tasks) + 1)
+
+
+class DispatcherAgentSessionMappingTests(DispatcherTestBase):
+    def test_db_failure_in_agent_session_mapping_does_not_abort_round(self):
+        """H-6：映射 INSERT 的 DB 层错误只回滚 savepoint，不影响整轮调度。"""
+        task = self.create_queued_task(timeout_seconds=600)
+        dispatcher = self._dispatcher(StubRuntimeAdapter(), owner_id="dispatcher-mapping-db")
+
+        def _broken_insert(conn, **kwargs):
+            # 模拟 DB 层语句错误（例如 VARCHAR 超长 / FK 违反），会让当前事务 aborted
+            conn.execute("SELECT 1 / 0")
+            return None
+
+        with (
+            mock.patch.object(
+                agent_sessions_repo, "insert_agent_session", side_effect=_broken_insert
+            ),
+            self.assertLogs("cfap.dispatcher", level="WARNING") as logs,
+        ):
+            result = dispatcher.dispatch_once()
+
+        self.assertEqual(result.started, [task.id])
+        updated_task = self.tasks.get_task(task.id)
+        self.assertEqual(updated_task.status, "running")
+        executions = self.executions.list_executions(task.id)
+        self.assertEqual(len(executions), 1)
+        execution = executions[0]
+        self.assertEqual(execution.status, "running")
+        self.assertIsNotNone(execution.runtime_execution_id)
+        # 映射没写入，但 submitted -> running 的落盘没有被回滚
+        self.assertIsNone(
+            agent_sessions_repo.get_agent_session_by_execution(self.conn, execution.id)
+        )
+        self.assertTrue(any("agent_sessions" in line for line in logs.output))
+
+    def test_validation_failure_in_agent_session_mapping_is_logged(self):
+        task = self.create_queued_task(timeout_seconds=600)
+        dispatcher = self._dispatcher(StubRuntimeAdapter(), owner_id="dispatcher-mapping-val")
+
+        with (
+            mock.patch.object(
+                agent_sessions_repo,
+                "insert_agent_session",
+                side_effect=ValidationError("session_type too long"),
+            ),
+            self.assertLogs("cfap.dispatcher", level="WARNING") as logs,
+        ):
+            result = dispatcher.dispatch_once()
+
+        self.assertEqual(result.started, [task.id])
+        self.assertEqual(self.tasks.get_task(task.id).status, "running")
+        self.assertTrue(any("session_type too long" in line for line in logs.output))
 
 
 class DispatcherLeaseTests(DispatcherTestBase):
@@ -1183,6 +1239,82 @@ class DispatcherLoopAndCLITests(DispatcherTestBase):
             rc = main(["--once"])
         self.assertEqual(rc, 2)
         self.assertIn("配置无效", buffer.getvalue())
+
+
+class DispatcherOpenMAAdapterCLITests(unittest.TestCase):
+    """P2：`--adapter openma` 的 CLI 选项与 adapter 构造（不联网、不启动 HTTP）。"""
+
+    def test_parser_defaults_to_stub_adapter(self):
+        args = _build_parser().parse_args([])
+        self.assertEqual(args.adapter, "stub")
+        self.assertIsNone(args.openma_url)
+        self.assertIsNone(args.openma_agent)
+        self.assertIsNone(args.openma_env)
+
+    def test_parser_accepts_openma_options(self):
+        args = _build_parser().parse_args(
+            [
+                "--adapter",
+                "openma",
+                "--openma-url",
+                "http://127.0.0.1:9999",
+                "--openma-agent",
+                "agent_cfg",
+                "--openma-env",
+                "env_cfg",
+            ]
+        )
+        self.assertEqual(args.adapter, "openma")
+        self.assertEqual(args.openma_url, "http://127.0.0.1:9999")
+        self.assertEqual(args.openma_agent, "agent_cfg")
+        self.assertEqual(args.openma_env, "env_cfg")
+
+    def test_parser_rejects_unknown_adapter(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            _build_parser().parse_args(["--adapter", "unknown"])
+
+    def test_build_adapter_openma_uses_cli_values(self):
+        args = _build_parser().parse_args(
+            [
+                "--adapter",
+                "openma",
+                "--openma-url",
+                "http://127.0.0.1:9999",
+                "--openma-agent",
+                "agent_cfg",
+                "--openma-env",
+                "env_cfg",
+            ]
+        )
+        adapter = _build_adapter(args)
+        self.assertIsInstance(adapter, OpenMAAdapter)
+        self.assertEqual(adapter.base_url, "http://127.0.0.1:9999")
+        self.assertEqual(adapter.default_agent_id, "agent_cfg")
+        self.assertEqual(adapter.default_environment_id, "env_cfg")
+
+    def test_build_adapter_openma_url_from_env(self):
+        args = _build_parser().parse_args(["--adapter", "openma"])
+        with mock.patch.dict(
+            os.environ, {"CFAP_OPENMA_URL": "http://127.0.0.1:8888"}, clear=False
+        ):
+            adapter = _build_adapter(args)
+        self.assertEqual(adapter.base_url, "http://127.0.0.1:8888")
+        self.assertIsNone(adapter.default_agent_id)
+        self.assertIsNone(adapter.default_environment_id)
+
+    def test_build_adapter_openma_default_url(self):
+        args = _build_parser().parse_args(["--adapter", "openma"])
+        with mock.patch.dict(os.environ, {}, clear=True):
+            adapter = _build_adapter(args)
+        self.assertEqual(adapter.base_url, "http://localhost:8787")
+
+    def test_build_adapter_stub_keeps_p1_behaviour(self):
+        args = _build_parser().parse_args(
+            ["--stub-auto-complete-after", "1.5", "--stub-fail-next", "2"]
+        )
+        adapter = _build_adapter(args)
+        self.assertIsInstance(adapter, StubRuntimeAdapter)
+        self.assertEqual(adapter.auto_complete_after_s, 1.5)
 
 
 if __name__ == "__main__":

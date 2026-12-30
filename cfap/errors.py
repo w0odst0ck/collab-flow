@@ -72,3 +72,26 @@ class LeaseLost(CfapError):
 
 class LeaseHeld(ConflictError):
     """该 Task 已存在有效租约（CFAP-02 §3.9 同一个 Task 同一时刻只能有一个有效租约）。"""
+
+
+class RuntimeUnavailable(CfapError):
+    """Runtime（OpenMA）不可达 / 连接失败 / 超时（CFAP-03 §5，错误码 13001）。"""
+
+    code = 13001
+
+
+class RuntimeRequestFailed(CfapError):
+    """Runtime 可达但拒绝了请求或返回非预期结构（HTTP 4xx/5xx，错误码 13002）。"""
+
+    code = 13002
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        status_code: int | None = None,
+        details: Any = None,
+        code: int | None = None,
+    ):
+        super().__init__(message, code=code, details=details)
+        self.status_code = status_code
