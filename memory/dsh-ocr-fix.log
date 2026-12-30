@@ -1,0 +1,79 @@
+## 1. 逐条对账表（18/18 已修）
+
+| 编号 | 状态 | 修复方式 |
+|---|---|---|
+| M-32 (HIGH) | ✅ | `001_init.sql` 头注释改为「首次建库用；后续 schema 变更新建 `002_xxx.sql`，不要改已记录的 001」；`migrate.py` 记录文件 SHA-256 校验和，已记录文件默认跳过，内容漂移默认报错，`--force` 可强制重跑 |
+| M-18 | ✅ | `schema_migrations` 增加 `checksum` 列（旧库自动 `ADD COLUMN IF NOT EXISTS`）；`recorded` 真正用于 skip；`--force` 重跑并更新校验和；审计校验和随记录写入 |
+| M-16 | ✅ | 跳过已应用文件后，正常部署不再重复执行 `CREATE INDEX` / `CREATE OR REPLACE FUNCTION`，避免 ACCESS EXCLUSIVE 锁 |
+| M-17 | ✅ | `migrate.py` 新增 `validate_schema()`：迁移后校验 13 张必需表、165 列、40 个命名约束、33 个索引、3 个触发器、2 个序列；缺失时打印明细并抛 `SchemaValidationError`；migrate 输出打印 `schema validation OK (...)` |
+| M-15 | ✅ | 触发器 `cfap_execution_events_guard()` 增加 `OLD.processed AND NOT NEW.processed` 与 `OLD.processed_at IS NOT NULL AND NEW.processed_at IS NULL` 两条 `RAISE EXCEPTION`；`repo/events.mark_execution_event_processed(..., processed=False)` 也在应用层抛 `ValidationError` |
+| M-19 | ✅ | 删除错位的 `_check_len(key,...)`；`reason` 真正持久化：冲正创建成功时向 `task_events` 追加 `cost_reversed` 事件（含原账目 id/冲正账目 id/金额/reason），幂等重放不重复写事件 |
+| M-20 | ✅ | `repo/executions._prepare_fields` 对 `_JSONB_COLUMNS` 统一 `jsonb(jsonable(value))`，同时获得深拷贝 |
+| M-21 | ✅ | `ExecutionClosed(ConflictError)`，去掉手抄 `code = 10003` |
+| M-22 | ✅ | `cancel_execution` 删除不可达 `_transition` 兜底，改为显式 `InvalidTransition(..., reason="只有 running 状态的 Execution 才能发起取消")` 并注释原因 |
+| M-23 | ✅ | `record_execution_result` / `record_execution_error` 改为**先 append 事件再 update_fields**；`append` 返回 `None`（重复事件）时原样返回不更新；结果事件 payload 改为 `{"result_recorded": True, "actor": actor}`，不再写误导的 `status: success` |
+| M-24 | ✅ | `update_execution_status` 的 `output` 走 `jsonable(output)`（与仓储层双保险） |
+| M-25 | ✅ | `001_init.sql` `cost_ledger.idempotency_key` 改 `VARCHAR(255)`；`record_cost_entry` 长度校验同步改 255；dev 库已按限定范围重置并重建 |
+| M-26 | ✅ | 新增复合索引 `idx_tasks_queue_order ON tasks (status, priority DESC, created_at DESC, id DESC)`，并纳入迁移后 schema 校验与测试期望 |
+| M-27 | ✅ | `repo/cost._decimal` 增加 `if not result.is_finite(): raise ValidationError(...)`（覆盖 Decimal 直传与字符串/float 输入，含 inf/-inf/NaN） |
+| M-28 | ✅ | 成本幂等命中时校验 `existing.task_id / cost_type / amount`，不一致抛 `IdempotencyConflict`（与 `create_execution` 契约一致） |
+| M-29 | ✅ | `tests/run_cfap_smoke.sh:78` 不再展开 `CFAP_DATABASE_URL`，只提示变量名、端口与容器状态，并注明「DSN 含口令，不回显」 |
+| M-30 | ✅ | `_transition` 把 `actor` 写入 `execution_events.payload["actor"]`（payload 已有 from/to_status，不额外写 task_event） |
+| M-31 | ✅ | 新增 `TASK_NON_EDITABLE_STATUSES = TASK_TERMINAL_STATUSES | {"completed"}`；`update_task` 对 completed/accepted/rejected/failed/cancelled 任务拒绝**任何**字段编辑并抛明确 `ValidationError` |
+
+## 2. 测试结果
+
+```
+Ran 166 tests in 3.827s
+OK
+```
+
+- 基线 154 条 → 现 166 条（新增 12 条回归测试），全过。
+- `tests/run_cfap_smoke.sh` 全流程也跑通（迁移 + 166 测试 OK）。
+
+## 3. 迁移验证结果
+
+已按要求重置 **仅** `127.0.0.1:55440/cfap` 的 `public` schema（`DROP SCHEMA public CASCADE; CREATE SCHEMA public;`），随后：
+
+首次迁移：
+```
+[migrate] 001_init.sql ... applied (194 ms)
+[migrate] schema validation OK (13 tables, 165 columns, 40 constraints, 33 indexes, 3 triggers)
+[migrate] done: applied 1 migration file(s), skipped 0
+```
+
+残留幂等（再次执行）：
+```
+[migrate] 001_init.sql ... skipped (already applied, 3 ms)
+[migrate] schema validation OK (13 tables, 165 columns, 40 constraints, 33 indexes, 3 triggers)
+[migrate] done: applied 0 migration file(s), skipped 1
+```
+两次均 `exit=0`。
+
+## 4. 有争议/取舍说明
+
+- **M-19 `reason`**：选择**真正持久化**而不是删参数。`cost_ledger` 表没有备注列，为不破坏 CFAP-02 表结构，把冲正原因写入 `task_events`（`event_type='cost_reversed'`，包含原/冲正账目 id、金额、reason）；仅在实际新建冲正条目时写，幂等重放不重复写审计事件。
+- **M-30 `actor`**：选择写入 `execution_events.payload["actor"]`，不额外补 `task_events`。原因：`_transition` 的全部公开路径都已校验 actor，写入既有事件 payload 改动最小，且与 `from_status`/`to_status` 同处一条审计事件；非状态路径的 `record_execution_result` / `record_execution_error` 事件 payload 也补了 actor。
+- **M-31 `metadata`**：按 finding 收紧为终态任务**任何字段**都拒绝编辑（含 metadata），不再保留例外；理由：终态后改写任何字段都可能影响成本/审批口径的历史一致性，且状态机已禁止后续状态转换。
+- **M-15 应用层**：除了 DDL 触发器，也在 `repo/events.mark_execution_event_processed` 对 `processed=False` 直接抛 `ValidationError`，让调用方得到明确业务异常；数据库触发器仍是最终兜底（测试两者都覆盖）。
+- **迁移默认跳过语义变化**：旧测试期望二次 `migrate` 仍返回 `["001_init.sql"]`，现已按新契约更新为返回 `[]`，并新增 `--force`、校验和漂移检测、schema 校验失败测试。
+- **M-25 校验长度**：列改 `VARCHAR(255)` 后，`record_cost_entry` 里的 `_check_len` 也同步从 128 改到 255，否则合法 134 字符推导键仍会被应用层拒绝。
+
+## 5. 新增/改动文件清单
+
+改动（均在红线允许范围内，新增内容未 commit/push）：
+- `cfap/migrations/001_init.sql`（M-15/M-25/M-26/M-32）
+- `cfap/migrate.py`（M-16/M-17/M-18/M-32）
+- `cfap/errors.py`（M-21）
+- `cfap/execution_manager.py`（M-22/M-23/M-24/M-30）
+- `cfap/task_manager.py`（M-31）
+- `cfap/repo/cost.py`（M-19/M-25/M-27/M-28）
+- `cfap/repo/executions.py`（M-20）
+- `cfap/repo/events.py`（M-15/M-30 相关事件约定）
+- `tests/run_cfap_smoke.sh`（M-29）
+- `tests/test_cfap_schema.py`（迁移 skip/force/checksum/schema 校验、触发器单向、复合索引期望）
+- `tests/test_cfap_idempotency.py`（成本归属冲突、长键、非有限数值、冲正 reason、processed 不可回退）
+- `tests/test_cfap_execution_manager.py`（重复事件不覆盖、output jsonable、actor 落盘、ExecutionClosed 继承、仓储层 jsonable）
+- `tests/test_cfap_task_manager.py`（终态任务拒绝编辑）
+
+未改动 `scripts/`、`plan/cfap/CFAP-0*.md`、其它既有测试，未引入新依赖，未 commit/push。
