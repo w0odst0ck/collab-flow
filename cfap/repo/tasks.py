@@ -166,6 +166,30 @@ def list_tasks(conn, filters: Mapping[str, Any] | None = None) -> list[Task]:
     return [Task.from_row(r) for r in rows]
 
 
+def list_by_statuses(conn, statuses, *, limit: int = 1000) -> list[Task]:
+    """按状态集合查询任务（Dispatcher 对账 / 并发占用统计用）。"""
+    statuses = tuple(statuses)
+    if not statuses:
+        return []
+    placeholders = ", ".join(["%s"] * len(statuses))
+    rows = conn.execute(
+        f"SELECT * FROM tasks WHERE status IN ({placeholders}) "
+        "ORDER BY priority DESC, created_at ASC, id ASC LIMIT %s",
+        [*statuses, int(limit)],
+    ).fetchall()
+    return [Task.from_row(r) for r in rows]
+
+
+def list_queued(conn, *, limit: int = 200) -> list[Task]:
+    """Dispatcher 待调度队列：priority DESC, created_at ASC（任务书 §3.2 第 3 步）。"""
+    rows = conn.execute(
+        "SELECT * FROM tasks WHERE status = 'queued' "
+        "ORDER BY priority DESC, created_at ASC, id ASC LIMIT %s",
+        (int(limit),),
+    ).fetchall()
+    return [Task.from_row(r) for r in rows]
+
+
 def update_fields(conn, task_id, fields: Mapping[str, Any]) -> Task:
     prepared = _prepare_fields(fields)
     if not prepared:

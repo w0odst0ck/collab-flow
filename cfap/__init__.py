@@ -6,7 +6,9 @@ P1（A 段）范围：
 - TaskManager / ExecutionManager / LeaseManager
 - 事件追加与幂等、成本账本仓储
 
-Runtime Adapter / Dispatcher 常驻进程不在本段范围内。
+P1（B 段）范围：
+- RuntimeAdapter 抽象与 StubRuntimeAdapter（内存假执行器）
+- Dispatcher 常驻进程（认领 / 租约 / 并发 / 超时 / 重试 / 恢复 / 对账）
 """
 
 __all__ = ["__version__"]

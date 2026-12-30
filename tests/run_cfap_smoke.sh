@@ -43,7 +43,7 @@ if [[ ! -x "$PY" ]]; then
     exit 1
 fi
 
-echo "[cfap-smoke] 1/3 检查 PostgreSQL 容器 ${CONTAINER}（端口 ${PG_PORT}）"
+echo "[cfap-smoke] 1/4 检查 PostgreSQL 容器 ${CONTAINER}（端口 ${PG_PORT}）"
 if command -v docker >/dev/null 2>&1; then
     if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$CONTAINER"; then
         echo "  容器已在运行，跳过启动"
@@ -80,14 +80,17 @@ if [[ "$ready" -ne 1 ]]; then
 fi
 echo "  数据库可连接"
 
-echo "[cfap-smoke] 2/3 执行迁移（幂等，可重复执行）"
+echo "[cfap-smoke] 2/4 执行迁移（幂等，可重复执行）"
 "$PY" -m cfap.migrate
 
-echo "[cfap-smoke] 3/3 运行测试"
+echo "[cfap-smoke] 3/4 运行测试"
 if [[ "$RUN_ALL" -eq 1 ]]; then
     "$PY" -m unittest discover tests -q
 else
     "$PY" -m unittest discover -s tests -p 'test_cfap_*.py' -q
 fi
+
+echo "[cfap-smoke] 4/4 Dispatcher CLI 冒烟（--once --dry-run）"
+"$PY" -m cfap.dispatcher --once --dry-run --owner-id cfap-smoke
 
 echo "[cfap-smoke] 全部通过"

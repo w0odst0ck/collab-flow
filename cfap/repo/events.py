@@ -46,6 +46,27 @@ def append_task_event(
     return TaskEvent.from_row(row)
 
 
+def get_last_task_event(
+    conn,
+    task_id,
+    *,
+    to_status: str | None = None,
+    event_type: str | None = None,
+) -> TaskEvent | None:
+    """返回某 Task 最近一条匹配事件（Dispatcher 计算重试退避时间源）。"""
+    sql = "SELECT * FROM task_events WHERE task_id = %s"
+    params: list[Any] = [as_uuid(task_id, "task_id")]
+    if to_status is not None:
+        sql += " AND to_status = %s"
+        params.append(to_status)
+    if event_type is not None:
+        sql += " AND event_type = %s"
+        params.append(event_type)
+    sql += " ORDER BY created_at DESC, id DESC LIMIT 1"
+    row = conn.execute(sql, params).fetchone()
+    return TaskEvent.from_row(row) if row else None
+
+
 def list_task_events(conn, task_id, *, limit: int = 200) -> list[TaskEvent]:
     rows = conn.execute(
         "SELECT * FROM task_events WHERE task_id = %s ORDER BY created_at ASC, id ASC LIMIT %s",

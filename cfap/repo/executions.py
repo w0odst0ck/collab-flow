@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from ..db import utcnow
 from ..errors import ValidationError
 from ..models import Execution, jsonable
 from . import as_uuid, jsonb
@@ -109,6 +110,47 @@ def get_by_task_and_no(conn, task_id, execution_no: int) -> Execution | None:
         (as_uuid(task_id, "task_id"), int(execution_no)),
     ).fetchone()
     return Execution.from_row(row) if row else None
+
+
+def list_by_statuses(conn, statuses, *, limit: int = 1000) -> list[Execution]:
+    """按状态集合查询 Execution（Dispatcher 非终态扫描 / 超时检查用）。"""
+    statuses = tuple(statuses)
+    if not statuses:
+        return []
+    placeholders = ", ".join(["%s"] * len(statuses))
+    rows = conn.execute(
+        f"SELECT * FROM executions WHERE status IN ({placeholders}) "
+        "ORDER BY created_at ASC, id ASC LIMIT %s",
+        [*statuses, int(limit)],
+    ).fetchall()
+    return [Execution.from_row(r) for r in rows]
+
+
+def list_timeout_candidates(conn, statuses, *, now=None, limit: int = 1000) -> list[Execution]:
+    """返回已到超时截止时间的非终态 Execution（Dispatcher 超时扫描专用）。
+
+    有效超时 = COALESCE(tasks.timeout_seconds, executors.timeout_seconds)；
+    started_at 为空或任何地方都没有配置超时的行不会返回，避免每轮全量扫描。
+    """
+    statuses = tuple(statuses)
+    if not statuses:
+        return []
+    if now is None:
+        now = utcnow()
+    placeholders = ", ".join(["%s"] * len(statuses))
+    rows = conn.execute(
+        "SELECT e.* FROM executions e "
+        "JOIN tasks t ON t.id = e.task_id "
+        "LEFT JOIN executors x ON x.id = t.executor_id "
+        f"WHERE e.status IN ({placeholders}) "
+        "AND e.started_at IS NOT NULL "
+        "AND COALESCE(t.timeout_seconds, x.timeout_seconds) IS NOT NULL "
+        "AND e.started_at + (COALESCE(t.timeout_seconds, x.timeout_seconds) "
+        "* INTERVAL '1 second') <= %s "
+        "ORDER BY e.started_at ASC, e.id ASC LIMIT %s",
+        [*statuses, now, int(limit)],
+    ).fetchall()
+    return [Execution.from_row(r) for r in rows]
 
 
 def next_execution_no(conn, task_id) -> int:
