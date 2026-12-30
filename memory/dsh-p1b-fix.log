@@ -1,0 +1,67 @@
+## 1. 逐条对账表（7 条）
+
+| 编号 | 状态 | 修法 |
+|---|---|---|
+| **H-16** | ✅ 已修 | 新增 `Dispatcher._has_runtime_execution_id()`（`bool(runtime_execution_id)`），让 `None` 与 `""` 同语义。`_query_runtime`、`_reconcile_single_execution`、`reconcile_execution` 三处全部改用该判定；空串走「未提交」路径：`created` 复用原 Execution 重新 `start_execution`，`submitted/running` 走 `RUNTIME_ID_MISSING` 失败重试，不再把 `None` 传给 `_apply_runtime_result`。补 2 个测试（created / submitted 两种空串场景）。 |
+| **H-17** | ✅ 已修 | 新增 `_persist_runtime_submission()`：每步先重新读取 Execution 当前状态，仅在 `created` 时做 `created -> submitted`，已在 `submitted` 时只补 `submitted -> running`（必要时顺带补写缺失的 `runtime_execution_id`），`running` 直接返回；回退分支用 `lease_token=None` 调同一状态感知流程，并捕获 `InvalidTransition/LeaseLost` 回读兜底，不再抛异常中止整轮。另在 standalone 运行时（`_standalone_depth > 0`）于写入 `runtime_execution_id` 后调用 `_commit_if_standalone()` 立即提交该单元，避免后续失败回滚丢掉绑定；测试外层事务下不提交（由外层决定）。补 1 个测试模拟第二次转换 `LeaseLost`，断言 `start_calls == 1`、无 `InvalidTransition`。 |
+| **M-11** | ✅ 已修 | `tests/run_cfap_smoke.sh` 第 4 步改为 `"$PY" -m cfap.dispatcher --once --dry-run --owner-id cfap-smoke`，真正覆盖 `python -m` 进程入口 → `_build_config()` → `db.connect()` → 新迁移 schema。 |
+| **M-12** | ✅ 已修 | 引入每轮 `self._round_memo`（`dispatch_once` 进入时重置、退出恢复），`_memo_get(kind, key, factory)` 按 `agent_id` / `executor_id` / `task_id` 缓存；`_effective_model_id` 缓存 agent 默认 model，`_timeout_seconds_for` 缓存 task 有效超时与 executor 超时。同时去掉 `_claim_queued` 中 `list_queued` 之后冗余的 `tasks_repo.get(candidate.id)`。补 agent / executor 两个 memo 测试。 |
+| **M-13** | ✅ 已修 | `DispatcherConfig.from_env` 的 float/int cast 全部包进 `try ... except (TypeError, ValueError) as exc: raise ValidationError(f"环境变量 {ENV_PREFIX}{suffix} 无效: ...") from exc`。补 `from_env` 非法值测试 + CLI 非法 env 返回 2 的测试。 |
+| **M-14** | ✅ 已修 | `_claim_queued` 写 `dispatched` 事件时移除 `lease_token`，改为只写非授权来源信息 `{"owner_id": self.owner_id, "lease_id": str(lease.id)}`。补测试遍历该 Task 全部 `task_events`，断言无 `lease_token` 键且事件 payload 不含 token 字符串。 |
+| **M-15** | ✅ 已修 | `cfap/repo/executions.py` 新增 `list_timeout_candidates(conn, statuses, *, now=None, limit=1000)`：SQL 侧 `JOIN tasks` / `LEFT JOIN executors`，按 `started_at IS NOT NULL AND COALESCE(tasks.timeout_seconds, executors.timeout_seconds) IS NOT NULL AND started_at + effective_timeout * INTERVAL '1 second' <= now` 过滤，仅返回真正到期候选。`_scan_timeouts` 改用该查询，并保留 per-round memo。补 repo 级过滤测试（到期 / 未到期 / 未启动 / 无超时配置四种行）。 |
+
+未改动：`scripts/`、`plan/cfap/CFAP-0*.md`、`001_init.sql`、非 cfap 测试、`cfap/runtime_adapter.py`、`tests/test_cfap_runtime_adapter.py`。本轮只改了 `cfap/dispatcher.py`、`cfap/repo/executions.py`、`tests/test_cfap_dispatcher.py`、`tests/run_cfap_smoke.sh`；未引入新依赖，未碰 git。
+
+## 2. 测试结果
+
+命令：
+
+```bash
+~/venvs/cfap/bin/python -m unittest discover tests -p "test_cfap_*.py" -q
+```
+
+结果：
+
+```
+Ran 240 tests in 6.905s
+OK
+```
+
+- 基线 231 条 → 现 240 条（新增 9 条测试，全部通过，原有 231 条无新增失败）
+- `tests/run_cfap_smoke.sh` 全流程通过（4/4，含新第 4 步）
+
+新增测试：
+- `test_from_env_malformed_values_raise_validation_error`
+- `test_cli_invalid_env_config_returns_2`
+- `test_dispatched_event_does_not_persist_lease_token`
+- `test_round_memoizes_agent_lookup_across_candidates`
+- `test_timeout_candidate_query_filters_non_due_and_unstarted`
+- `test_round_memoizes_executor_lookup_for_timeout_scan`
+- `test_lease_lost_on_second_transition_does_not_raise_or_resubmit`
+- `test_empty_runtime_id_on_submitted_execution_fails_without_crashing`
+- `test_empty_runtime_id_on_created_execution_restarts_once`
+
+## 3. `python -m cfap.dispatcher --once` 输出
+
+```text
+$ CFAP_DATABASE_URL=postgresql://cfap:cfap_local_dev@127.0.0.1:55440/cfap ~/venvs/cfap/bin/python -m cfap.dispatcher --once
+dispatch_once: claimed=0 started=0 completed=0 failed=0 timed_out=0 reconciled=0
+owner_id=dispatcher:7f34b508 dry_run=False
+exit=0
+```
+
+冒烟脚本第 4 步输出：
+
+```text
+[cfap-smoke] 4/4 Dispatcher CLI 冒烟（--once --dry-run）
+dispatch_once: claimed=0 started=0 completed=0 failed=0 timed_out=0 reconciled=0
+owner_id=cfap-smoke dry_run=True
+[cfap-smoke] 全部通过
+```
+
+## 4. 争议 / 取舍
+
+1. **H-17 的「独立提交单元」在单元测试里不会真正 commit**：测试基类使用外层事务（`CfapDBTestCase` 在 `BEGIN` 后逐测试回滚），此时 `_standalone_depth == 0`，刻意不调用 `conn.commit()`，以免把测试夹具提交掉；独立进程运行时（`_unit_of_work` 检测到连接 IDLE）才会在写入 `runtime_execution_id` 后立即提交。真实 standalone 路径由冒烟脚本的 `--once --dry-run` 走 CLI/DB 入口，但 dry-run 不启动执行，因此该提交分支没有用真实 PostgreSQL 独立连接做破坏性测试（避免留下不可回滚测试数据）。
+2. **M-12 没有无差别缓存 Task 行**：`dispatch_once` 第 2 步对账会修改 Task 状态，第 3 步又会重新统计 `dispatching/running`；若按 `task_id` 缓存整行 Task 会读到上一阶段的陈旧状态。因此只缓存 agent 默认 model、executor 超时配置、task 有效超时（这些字段 Dispatcher 本轮不会修改）；`_scan_timeouts` 对真正到期的候选仍按需读取 Task（数量已由 M-15 SQL 过滤到实际超时行）。
+3. **M-15 的 SQL 过滤与 Python 判定保持同一有效超时定义**：`COALESCE(tasks.timeout_seconds, executors.timeout_seconds)`，关联 `tasks.executor_id`，与 `_timeout_seconds_for(task)` 一致；`timeout_seconds` 均无配置的行不进入候选，与 `_maybe_timeout` 中 `timeout_s is None` 直接返回的行为一致。
+4. **M-14 事件字段**：按任务书建议只保留 `owner_id` 与 `task_leases` 行 id（`lease_id`），未再写入任何可重放的授权凭证。

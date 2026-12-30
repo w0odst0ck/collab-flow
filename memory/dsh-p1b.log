@@ -1,0 +1,187 @@
+已完成 CFAP P1-B 实现、测试与真库演练。以下是交付报告。
+
+---
+
+## 1. 新增与改动文件清单
+
+| 文件 | 行数 | 说明 |
+|---|---:|---|
+| `cfap/runtime_adapter.py` | 341 | **新增**：`RuntimeAdapter(ABC)` + `StubRuntimeAdapter` |
+| `cfap/dispatcher.py` | 1321 | **新增**：`DispatcherConfig`、`DispatchResult`、`Dispatcher`、CLI `main()`（`python -m cfap.dispatcher`） |
+| `tests/test_cfap_runtime_adapter.py` | 206 | **新增**：2 个测试类 / 18 个测试方法 |
+| `tests/test_cfap_dispatcher.py` | 983 | **新增**：7 个测试类 / 47 个测试方法 |
+| `cfap/repo/tasks.py` | 252 | 增加 `list_by_statuses()`、`list_queued()`（`priority DESC, created_at ASC`） |
+| `cfap/repo/executions.py` | 166 | 增加 `list_by_statuses()`（非终态/超时扫描） |
+| `cfap/repo/events.py` | 160 | 增加 `get_last_task_event()`（重试退避时间源） |
+| `cfap/__init__.py` | 16 | 更新模块 docstring（补充 P1-B 范围） |
+| `tests/run_cfap_smoke.sh` | 96 | 增加第 4 步 Dispatcher CLI `--health-check` 冒烟（可选项） |
+
+未改 `scripts/`、未改 `001_init.sql`、未改既有测试、未加依赖、未 commit/push。
+
+---
+
+## 2. 测试结果
+
+```text
+~/venvs/cfap/bin/python -m unittest discover tests -p "test_cfap_*.py" -q
+Ran 231 tests in 6.464s
+OK
+```
+
+- 原有测试：166 个，全过（未改一字）
+- 新增测试：**65 个**（runtime_adapter 18 + dispatcher 47），全过
+- 共 231 个
+- `tests/run_cfap_smoke.sh` 也全过（含迁移校验 + 231 测试 + `--health-check`）
+
+新增测试覆盖点与任务书验收逐条对应：
+
+| 验收点 | 测试 |
+|---|---|
+| 认领 → dispatching → running；Execution submitted/running | `test_claim_queued_task_creates_execution_and_runs` |
+| 优先级 `priority DESC` / 同优先级 `created_at ASC` | `test_priority_order_high_first`、`test_same_priority_created_at_asc` |
+| 全局/Agent/模型并发上限 | `test_global_max_concurrency`、`test_per_agent_max_concurrency`、`test_per_model_max_concurrency` |
+| 幂等（重复 dispatch / 同 idempotency_key） | `test_repeat_dispatch_does_not_create_second_execution`、`test_duplicate_submit_same_idempotency_key_is_noop` |
+| 租约 token / `LeaseLost` / 过期重认领 / 续期 | `DispatcherLeaseTests` 4 个用例 |
+| 超时（task/executor 超时、无配置不超时、直接 `handle_timeout`） | `DispatcherTimeoutTests` 6 个用例 |
+| 失败重试、指数退避、耗尽 `max_retries` | `DispatcherFailureRetryTests` 5 个用例 |
+| 重启恢复（新 owner 接管、不重复建 Execution、未提交 Execution 复用） | `DispatcherRecoveryTests` 6 个用例 |
+| 租约过期对账（runtime 已成功→completed；无 Execution→requeue） | `test_expired_lease_but_runtime_completed_reconciles_completed` 等 |
+| 退避未到期不认领 | `test_retry_waiting_not_claimed_before_backoff`、`test_timeout_retry_waits_backoff_then_creates_new_execution` |
+| 常驻循环 / `stop()` / SIGTERM 语义 | `test_start_runs_loop_until_stop`、`test_stop_interrupts_poll_wait` |
+| CLI `--once` / `--health-check` / dry-run | `DispatcherLoopAndCLITests` 5 个用例 |
+| 完成后 final_acceptance → awaiting_approval | `test_final_acceptance_moves_completed_to_awaiting_approval` |
+
+---
+
+## 3. 真库演练输出
+
+`CFAP_DATABASE_URL=postgresql://cfap:cfap_local_dev@127.0.0.1:55440/cfap`
+
+### 3.1 `--health-check` 与空库 `--once`
+
+```text
+--- health-check ---
+health_check: OK (True)
+rc=0
+--- once (empty db) ---
+dispatch_once: claimed=0 started=0 completed=0 failed=0 timed_out=0 reconciled=0
+owner_id=dispatcher:656a3daa dry_run=False
+rc=0
+```
+
+### 3.2 `--once` 真库调度（3 个 queued，优先级 10/5/1，`--max-concurrency 2`）
+
+```text
+dispatch_once: claimed=2 started=2 completed=0 failed=0 timed_out=0 reconciled=0
+owner_id=drill-once dry_run=False
+  claimed: 3e7ef68d-b6f8-4f66-8d60-a35b8148706d, 4ce90593-79c8-4166-8957-744c14ac8119
+  started: 3e7ef68d-b6f8-4f66-8d60-a35b8148706d, 4ce90593-79c8-4166-8957-744c14ac8119
+```
+
+调度后数据库状态（已验证已提交）：
+
+```text
+CFAP-TASK-002173 high prio=10 status=running  exec=running  lease_owner=drill-once
+CFAP-TASK-002174 mid  prio=5  status=running  exec=running  lease_owner=drill-once
+CFAP-TASK-002172 low  prio=1  status=queued   exec=None     lease_owner=None
+```
+
+说明：高/中优先级先被认领，全局并发=2 使低优先级本轮不认领。
+
+### 3.3 常驻进程端到端（`--poll 0.2 --stub-auto-complete-after 0`，SIGTERM 优雅退出）
+
+```text
+dispatcher 启动: owner_id=drill-resident poll=0.2s max_concurrency=2 lease_ttl_ms=60000 dry_run=False
+dispatcher 已停止
+resident_exit_code=0
+```
+
+跑完后数据库核对：
+
+```text
+high prio=10 status=completed exec=completed execution_no=1 output={'stub': True, ...}
+mid  prio=5  status=completed exec=completed execution_no=1 output={'stub': True, ...}
+low  prio=1  status=completed exec=completed execution_no=1 output={'stub': True, ...}
+active leases = 0;  leases by status = [{'lease_status':'released','n':3}]
+事件顺序: high dispatched -> high execution_started -> mid dispatched -> mid execution_started
+         -> high execution_completed -> mid execution_completed -> low dispatched -> low started -> low completed
+```
+
+即：第 1 轮按优先级认领 high+mid（并发 2），第 2 轮对账完成 high/mid 后认领 low，第 3 轮完成 low，SIGTERM 后当前轮做完退出。
+
+> 当前真库保留了这次演练的 3 个 `completed` 任务与 fixtures，无 queued/running/active lease；随后再次执行 `--once` 输出 `claimed=0`。
+
+---
+
+## 4. 与设计文档的对应表
+
+### CFAP-03 §4 Dispatcher
+
+| 要求 | 代码位置 |
+|---|---|
+| §4.1 常驻进程、不依赖 cron | `Dispatcher.start()/stop()`（`cfap/dispatcher.py`）、`main()` 常驻分支；SIGTERM/SIGINT 优雅退出 |
+| §4.2 调度流程：扫描 queued → 申请 Lease → Execution Manager → Runtime Adapter → 记 Runtime ID | `dispatch_once()` → `_claim_queued()` → `claim_task()` / `TaskManager.transition_task` → `ExecutionManager.create_execution` → `_start_execution()` |
+| §4.3 `start/stop/dispatch_once/claim_task/release_lease/renew_lease/handle_timeout/reconcile_execution` | `Dispatcher` 同名公共方法全部实现；另有 `DispatchResult`、`DispatcherConfig` |
+| §4.4 优先级 | `tasks_repo.list_queued()`：`ORDER BY priority DESC, created_at ASC, id ASC` |
+| §4.4 全局 / Agent / 模型并发 | `_claim_queued()` 中 `total` / `per_agent` / `per_model` 计数 + `max_concurrency*` 配置 |
+| §4.4 重试指数退避 | `DispatcherConfig.backoff_seconds()` + `_promote_retry_waiting()`（时间源：`task_events` 最近一次 `to_status='retry_waiting'`） |
+| §4.4 超时按任务配置 | `_timeout_seconds_for()`（task 优先，回退 executor）＋ `_maybe_timeout()` / `_scan_timeouts()` / `handle_timeout()` |
+| §4.4 失败按错误类型/次数决定重试 | `_apply_task_failure()`：`retry_count < max_retries` → `retry_waiting`，否则 `failed` |
+| §4.5 提交前先建持久化 Execution | `_claim_queued()` 先查非终态 Execution（有则接管），无则 `create_execution` 后再调用 runtime |
+| §4.5 稳定幂等键 | Execution 默认 `idempotency_key = task_id:execution_no`；`_build_start_request()` 把该键传给 adapter；Stub 对同键重复提交返回原 `runtime_execution_id` |
+| §4.5 提交异常恢复先查原 Execution 状态，仅确认未提交才重新发起 | `_reconcile_single_execution()`：`runtime_execution_id is None` 且 `created` → 复用原 Execution 重新提交；`runtime_execution_id` 已有 → 只查 `adapter.get_execution` 对账，绝不新建 |
+
+### CFAP-03 §5 Runtime Adapter
+
+| 要求 | 代码位置 |
+|---|---|
+| §5.2 统一接口 | `RuntimeAdapter` ABC：`health_check/create_session/start_execution/get_execution/get_session/cancel_execution` 为抽象方法；`list_events/get_events/get_usage` 为可选默认实现 |
+| §5.1 业务不绕过 Adapter | Dispatcher 全部 runtime 交互经 `self.adapter` |
+| Stub 行为参数 | `StubRuntimeAdapter(auto_complete_after_s, fail_next, pending_forever, raise_on_start, healthy, clock, failure_message, default_output)` |
+| Stub 幂等提交 | `start_execution` 按 `idempotency_key` 去重，返回原 `runtime_execution_id` |
+
+### CFAP-05 §4.5 调度改造
+
+| 条目 | 实现 |
+|---|---|
+| 调度与 Executor 解耦 | Dispatcher 仅依赖 `RuntimeAdapter`，不 import 具体 executor |
+| 引入 Dispatcher 常驻进程 | `Dispatcher.start()`；`python -m cfap.dispatcher` |
+| 引入任务 Lease | `LeaseManager.acquire` + `task_leases` 唯一索引（`claim_task`） |
+| 引入 Lease 续约 | 每轮 reconcile 对自持租约调用 `renew_lease()`（`_reconcile_task`） |
+| 引入过期 Lease 回收 | `dispatch_once()` 第 1 步 `LeaseManager.expire_stale()` |
+| 全局 / Agent / 模型并发限制 | `DispatcherConfig.max_concurrency*` + `_claim_queued()` guard |
+| 任务超时管理 | `_scan_timeouts()` + `_maybe_timeout()` + `handle_timeout()` |
+| 幂等提交机制 | 持久化 Execution 先建 + stable `idempotency_key` + Stub 幂等重放 + 对账不重复创建 |
+
+### CFAP-05 §4.6 验收清单
+
+- [x] 原有测试全部通过（166）
+- [x] 新增 Task Manager / Execution Manager 测试（P1-A 既有，仍全过）
+- [x] 新增 Dispatcher 测试（65 个新测试）
+- [x] 多任务正常排队（`test_priority_order_high_first`、真库演练）
+- [x] 按优先级调度（同上）
+- [x] Dispatcher 重启后可恢复（`test_restart_new_owner_adopts_running_task_without_new_execution`、`test_restart_adopts_unsubmitted_execution_without_creating_new`）
+- [x] 重复提交不造成重复创建（`test_repeat_dispatch_does_not_create_second_execution`、`test_duplicate_submit_same_idempotency_key_is_noop`）
+- [x] Lease 过期后能重新对账（`test_expired_lease_but_runtime_completed_reconciles_completed`、`test_stale_lease_without_execution_is_requeued_and_reclaimed`）
+- [x] 原有预算/成本功能正常（既有 166 测试全过）
+
+---
+
+## 5. 偏差 / 取舍 / 不确定点
+
+1. **CLI 入口**：选在 `cfap/dispatcher.py`（`python -m cfap.dispatcher`），未建 `cfap/__main__.py` 或 `cfap/cli.py`。
+2. **RuntimeAdapter 可选方法**：任务书要求 6 个抽象方法；CFAP-03 §5.2 的 `list_events` / `get_usage` 做成**可选默认实现**（`get_events` 为 `list_events` 别名），Stub 已覆盖。未实现 CFAP-03 §5.4 `RuntimeCapabilities`（留 P2）。
+3. **`dry_run` 语义**：为避免任务停在 `dispatching` 却无法合法回到 `queued`，`dry_run` 只做「acquire lease → 记录 claimed → 立即 release lease」，**不改任务状态、不建 Execution、不调 runtime**；任务保持 `queued`。
+4. **无 Execution 的租约丢失**：状态机不允许 `dispatching/running -> queued`，因此走 `dispatching/running -> retry_waiting -> queued`，error_code=`LEASE_LOST_NO_EXECUTION`；该事件标记 `immediate_requeue=True`，**跳过退避**并在同一轮推进回 `queued` 重新认领；该路径**不消耗 retry_count**（因为从未产生 Execution）。若 `retry_count >= max_retries` 则直接 `failed`。
+5. **退避时间源与指数**：从 `task_events` 最近一条 `to_status='retry_waiting'` 的 `created_at` 取时间（无事件回退 `task.updated_at`）；延迟 = `min(base * factor ** retry_count, cap)`，`retry_count` 为已创建的重试 Execution 数，首败 `retry_count=0` → `base`。`task_events` 是 append-only，不能回写时间，测试通过配置 `base=0/60` 控制。
+6. **reconcile 判定细节**：
+   - 租约归属：有 active 租约且属于自己 → 续期并对账；属于其他 live owner → 跳过不抢；无 active（过期/丢失）→ 先尝试 `acquire` 接管再对账。
+   - 有非终态 Execution：`runtime completed` → Execution completed + Task completed（`approval_policy.final_acceptance/post_execution` 为真再 `completed -> awaiting_approval`）；`runtime failed/cancelled/timeout` → Execution failed + Task `retry_waiting/failed`；`runtime running` → 确保 Execution/Task 落在 running 并检查超时；`runtime_execution_id is None` 且 `created` → **复用原 Execution 重新提交**（仅此情况允许重新发起）；无 runtime id 但状态非 `created` → `RUNTIME_ID_MISSING` 失败；`adapter` 抛异常 → 本轮跳过（超时仍生效）；runtime 返回 `not_found/unknown` → `RUNTIME_UNKNOWN` 失败。
+   - 只有终态 Execution 但 Task 停在 `dispatching/running`：按最新 Execution 落 completed 或走失败重试。`dispatching` 落 completed 时按状态机先 `dispatching -> running -> completed`。
+7. **状态机严格导致的中间转换**：Execution 从 `created` 失败落盘必须走 `created -> submitted -> running -> failed`（状态机无 `created -> failed`），因此 start 失败会产生中间事件；`waiting` 超时也会先 `waiting -> running` 再 `failed`。
+8. **错误码约定**（写入 `executions.error_code`）：`TIMEOUT`、`START_FAILED`、`START_RESPONSE_INVALID`、`RUNTIME_FAILED`、`RUNTIME_CANCELLED`、`RUNTIME_UNKNOWN`、`RUNTIME_ID_MISSING`、`LEASE_LOST_NO_EXECUTION`、`EXECUTION_CREATE_FAILED`、`EXECUTION_FAILED`。
+9. **Stub 跨进程限制**：Stub 是内存假执行器，CLI 每次新进程启动都会丢失上一次的 runtime 记录；因此真库上若跨进程再次 `--once` 对账仍在 `running` 的旧 Stub 任务，会按 `RUNTIME_UNKNOWN` 走失败重试（P2 OpenMA 持久化后消失）。本次演练已通过「同一常驻进程多轮」完成闭环，并在阶段间清理了未提交/悬空的 Stub 运行态。
+10. **事务边界（重要发现）**：psycopg 默认 `autocommit=False`，Dispatcher 中裸 SELECT 会隐式开事务，使后续 `conn.transaction()` 退化为 SAVEPOINT，进程 `close()` 会把整轮写入回滚。已在 `Dispatcher._unit_of_work()` 中处理：独立运行时（连接起始为 IDLE）成功结束后 `commit()`、异常 `rollback()`；测试外层事务（起始 INTRANS）则不提交，保持既有 rollback 式测试隔离。该问题由真库演练发现并验证修复。
+11. **并发占用口径**：按 `tasks.status IN (dispatching, running)` 计数（未把 `executors.max_concurrency` 纳入 P1-B，任务书未要求；P3 执行器管理可接入）。per-model 取 `task.model_id`，为空时回退 `agent.default_model_id`。
+12. **`DispatchResult` 字段口径**：`claimed/started/completed/failed/reconciled` 为 Task ID 列表，`timed_out` 为 Execution ID 列表；`reconciled` 记录发生租约丢失/接管并实际对账处理的 Task。
+13. **真库现状**：当前开发库保留了第 2 阶段演练的 3 个 `completed` 任务、3 个 released 租约及对应 agent/model/executor（无 queued/running/active lease）；Phase 1 的 running 数据已在 Phase 2 前 truncate 清理。`--once` 复查输出 `claimed=0`；全量 231 测试在此数据存在的情况下仍全过。
