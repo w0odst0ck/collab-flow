@@ -11,3 +11,6 @@ manifest.lock
 designs/
 .pytest_cache/
 .ruff_cache/
+
+# 本机执行器临时目录（OpenClaw TMPDIR）
+.openclaw/
