@@ -1,0 +1,44 @@
+P4 OCR 修复完成：19 条 high/medium 全部清零，全量 cfap 测试 **578 全过**（基线 557 + 新增 21 条回归测试）。
+
+## 1. 逐条对账
+
+> 说明：任务书编号与 findings 原文编号并非完全一一对应（如任务书 M-12 对应 findings [20]、M-14/M-27 对应 findings [27]/[14]），下面按 findings **[10]–[28]** 全量对账，确保 19 条无遗漏。
+
+| 编号 | 状态 | 修法与落点 |
+|---|---|---|
+| **H-28** | ✅ 已修 | `budget_guard.py`：预留/释放事件改为代际化（`cfap:budget_*:<exec_id>:<generation>`，`sequence_no` 存代际号）。重放只在「当前代际仍 active」时返回已有预留；已 release 后再次 reserve 开启新代际、重新校验并写新事件。`repo/budget.py` 的 active 判定同步改为最大 reserved 代际 > 最大 released 代际。 |
+| **M-10** | ✅ 已修 | `repo/cost_reports.py` `aggregate_costs`：`amount` 改用 `COALESCE(cl.amount_base, cl.amount)` 汇总基准币种金额。 |
+| **M-11** | ✅ 已修 | `cost_manager._report_rows`：逐行格式化捕获 `ValidationError/InvalidOperation/ValueError/TypeError`，单行坏数据只告警并跳过，不再炸整个报表。 |
+| **M-12** | ✅ 已修 | ① `budget_guard.check_all` 不再吞 `_effective_model_id` 的 `ValidationError`，显式写入 `model` 检查 denied（`reason=model_id_invalid`，`allowed=False`），模型预算 fail-closed；② findings [12] Dispatcher 热循环：`_claim_queued` 外包 `BudgetGuard.cycle()`，全局/模型预算聚合按轮缓存，每个维度每轮只查一次。 |
+| **M-13** | ✅ 已修 | `dispatcher._record_budget_blocked` 改用 `get_last_task_event(..., event_type="budget_blocked")` 精确判重，中间插入其它事件也不会重复写。 |
+| **M-14** | ✅ 已修 | `approval_manager`：`_decide` 仅在 `_sync_task_on_*` 未实际发生状态转换（no-op 分支）时补写独立 `approval_approved/rejected` 审计事件，正常路径不再出现两条同类型事件。 |
+| **M-15** | ✅ 已修 | `expire_pending_approvals` 单条审批 `ValidationError` 捕获并记录日志/加入 `skipped`，继续扫描其它审批；`list_pending_approvals` 不再被单条坏策略毒化。`create_approval`/`_decide` 同样使用安全超时读取。 |
+| **M-16** | ✅ 已修 | `cost_reports`：`quantity` 仅在单一 `cost_type` 时求和，多类型返回 `NULL` 并带 `cost_type_count`/`quantity_mixed_units`；新增 `quantity_by_cost_type` 按类型分段；报表 `notes` 明确说明单位不可合计。 |
+| **M-17** | ✅ 已修 | `reserve_budget`：自动预估为 0 时返回 `allowed=True, reserved=False, reason="pricing_unknown"`，不写预留事件、不写 `estimated_cost`；`release_reservation` 对预留额 ≤0 的情况记 `unused=0, overrun=0`，不再把真实成本误报成 overrun。 |
+| **M-18** | ✅ 已修 | `cost_manager._compute_cost` 与 `_write_ledger_raw`：`amount`/`amount_base` 统一量化到 `NUMERIC(24,12)`；对账期望值复用同一量化结果，修复幂等重试 `IdempotencyConflict` 与虚假 mismatch。 |
+| **M-19** | ✅ 已修 | `repo/budget.py` 从 `state_machine.EXECUTION_FINAL_STATUSES` 派生 `_FINAL_EXECUTION_STATUSES` 并用绑定参数拼 SQL，消除三处终态集合漂移。 |
+| **M-20** | ✅ 已修 | 同 M-12 的 `check_all` 修复：非法 model_id 不再导致模型预算静默跳过，显式 denied；Dispatcher 侧因此 fail-closed 阻断认领。 |
+| **M-21** | ✅ 已修 | `budget_guard` 增加 `cycle()` 轮内快照缓存（全局/模型 `sum_ledger_amount` + `sum_active_reservations`）；`check_all` 内部任务解析只做一次，轮内复用调用方已加载的 Task，避免重复读库。 |
+| **M-22** | ✅ 已修 | `cost_manager._normalize_pricing_unit`：未知 `pricing_unit` 不再静默回落默认单位，改为抛 `ValidationError`（缺省空值仍默认 `per_1m_tokens`）。 |
+| **M-23** | ✅ 已修 | `_compute_cost(..., model_cache=...)`；`reconcile_execution_cost` 循环内按 `model_id` 复用模型查询，4 条同模型 usage 只查 1 次 `models`。 |
+| **M-24** | ✅ 已修 | `repo/budget.py` `sum_ledger_amount` 改用 `COALESCE(cl.amount_base, cl.amount)`，并更新 docstring 说明基准币种口径。 |
+| **M-25** | ✅ 已修 | `sum_active_reservations` 改为 `SUM(GREATEST(e.estimated_cost - COALESCE(execution_ledger_total, 0), 0))`（`LEFT JOIN LATERAL` 汇总该 execution 账本），在途消耗不再被预留 + 实际成本重复计算。 |
+| **M-26** | ✅ 已修 | `_timeout_seconds_for`：扁平键优先，之后支持按类型的嵌套 policy mapping（如 `approval_policy["final_acceptance"]["timeout_seconds"]`，也支持 `None`/0 禁用超时）。 |
+| **M-27** | ✅ 已修 | `_decide` 锁顺序改为统一「先 task 后 approval」：先无锁读 approval 取 `task_id` → `tasks_repo.get_for_update` 锁 task → `approvals_repo.get_for_update` 锁 approval 并重新校验 `status`，与 `create_approval` 一致。 |
+
+## 2. 测试结果
+
+- 命令：`CFAP_DATABASE_URL=postgresql://cfap:cfap_local_dev@127.0.0.1:55440/cfap ~/venvs/cfap/bin/python -m unittest discover tests -p "test_cfap_*.py" -q`
+- 结果：**Ran 578 tests … OK**（基线 557 全过，无失败；新增 21 条）
+- 新增测试：`tests/test_cfap_p4_ocr_fixes.py`，覆盖上述全部 19 条（预留代际/零预估/净额、混币种报表、数量分段、单行隔离、量化幂等、未知定价单位、N+1 缓存、锁顺序、嵌套 timeout、单条策略隔离、轮内聚合快照等）。
+- 更新既有测试：`tests/test_cfap_approval_manager.py` 中 `test_reject_moves_task_to_rejected` 的 `approval_rejected` 事件数断言由 2 改为 1（对应 M-14 审计事件去重）。
+
+## 3. 取舍说明
+
+- **M-10 混合币种**：选择 `amount_base` 作为权威汇总口径（`COALESCE(amount_base, amount)`），同时在 `totals` 与报告顶层输出 `amount_basis="amount_base"`、`mixed_currency`、`currencies` 和 `notes` 中文说明；不按币种拆行，保持既有 `rows`/`totals.amount` 字段兼容。
+- **M-14/M-27 锁顺序**：统一为 **task → approval**；`_decide` 先做一次无锁 approval 读来拿 `task_id`，再锁 task，再锁 approval 并重查 `status`，既保持既有的 `NotFound/Conflict` 语义，也避免与 `create_approval` 的 task→approval 顺序相反造成死锁。
+- **M-26 嵌套 policy**：采用与 `_final_reject_target` 一致的「扁平键优先，再按 `approval_type` 嵌套 mapping」顺序；嵌套 mapping 中支持 `<type>_timeout_seconds` / `approval_timeout_seconds` / `timeout_seconds`，并保留 `None`/≤0 禁用超时语义。
+- **M-16 quantity 汇总**：单 `cost_type` 时保持原数值；跨 `cost_type` 时把顶层 `quantity` 置为 `None`，改为提供 `quantity_by_cost_type` 分段与 `quantity_mixed_units` 标记，避免 tokens 与调用次数相加的无意义数字。
+- **H-28 幂等重放**：保留了原有「同代际重放返回原金额」的既有契约（现有 `test_reserve_is_idempotent` 要求 2 仍为 2），但已修复“已释放仍报 reserved”的核心问题；已释放后的再次预留走新代际并真正重新占用预算。
+- **M-22 未知定价单位**：选择抛 `ValidationError`（fail-closed）而非返回 `known=False`，避免错误单价静默落入账本；与 `cost_manager` 其它非法配置处理一致。
+- 未改 `scripts/`、`001_init.sql`、非 cfap 测试，未引入新依赖，未执行 git 操作。

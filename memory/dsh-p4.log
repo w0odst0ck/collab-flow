@@ -1,0 +1,152 @@
+# CFAP P4 交付报告：可靠性与治理（BudgetGuard + CostManager + ApprovalManager）
+
+## 1. 新增 / 改动文件清单
+
+**新增生产代码（均在 `cfap/`）**
+
+| 路径 | 行数 | 说明 |
+|---|---:|---|
+| `cfap/budget_guard.py` | 565 | `BudgetGuard`：任务/全局/模型预算、预估、预留/释放、并发串行化 |
+| `cfap/cost_manager.py` | 1043 | `CostManager`：用量、成本计算、Ledger 幂等落账、对账、查询、报表、告警 |
+| `cfap/approval_manager.py` | 575 | `ApprovalManager`：执行前/验收审批、超时、拒绝后流转、能力标记 |
+| `cfap/repo/approvals.py` | 176 | `approvals` 表仓储（pending 守卫、历史不覆盖） |
+| `cfap/repo/budget.py` | 87 | 预算聚合查询（有效预留 / ledger 净额） |
+| `cfap/repo/cost_reports.py` | 164 | Cost Ledger 白名单维度 SQL GROUP BY 报表 |
+
+**改动既有代码（均在 `cfap/`）**
+
+| 路径 | 行数 | 改动 |
+|---|---:|---|
+| `cfap/errors.py` | 127 | 新增 `BudgetExceeded`(14001) / `ApprovalUnavailable`(14002) / `ApprovalExpired` |
+| `cfap/dispatcher.py` | 1785 | 认领前预算门禁（fail-closed + `budget_blocked` 事件）；验收审批自动创建；session 对账补齐 |
+| `cfap/event_worker.py` | 1269 | 用量落库后调用 `CostManager.process_usage` 自动落账；进入 `awaiting_approval` 时自动创建验收审批 |
+
+**新增测试**
+
+| 路径 | 行数 | 用例数 |
+|---|---:|---:|
+| `tests/test_cfap_budget_guard.py` | 551 | 42 |
+| `tests/test_cfap_cost_manager.py` | 637 | 34 |
+| `tests/test_cfap_approval_manager.py` | 496 | 31 |
+| `tests/test_cfap_reliability.py` | 739 | 16 |
+
+未改：`cfap/migrations/001_init.sql`、`scripts/`、非 cfap 测试；未引入新依赖；未 commit/push。
+
+## 2. 测试结果
+
+```
+~/venvs/cfap/bin/python -m unittest discover tests -p "test_cfap_*.py" -q
+Ran 557 tests in 16.407s
+OK
+```
+
+- 基线：**434 条全过**
+- 新增：**123 条**（预算 42 + 成本 34 + 审批 31 + 可靠性 16）
+- 既有 cfap 测试 **零新增失败**
+
+## 3. CFAP-05 §7.2 / §7.3 / §7.4 逐项对照
+
+### §7.2 预算治理（9/9）
+
+| 项目 | 实现与覆盖 |
+|---|---|
+| 任务预算限制 | `check_task_budget`：`budget_limit=NULL` 不限制；否则对比 `actual_cost + 有效预留` |
+| 全局预算限制 | `check_global_budget`：`config.global_budget_limit` > env `CFAP_GLOBAL_BUDGET` > 不限制；对比 ledger 净额 + 全部预留 |
+| 模型预算限制 | `check_model_budget`：`config.model_budgets` > `models.config.budget_limit` / `models.config.budget.limit` |
+| 执行前预算检查 | `check_all`（任务+全局+模型）；`Dispatcher._claim_queued` 认领前检查，异常 fail-closed |
+| 预算预留 | `reserve_budget`：写 `executions.estimated_cost` + `execution_events(budget_reserved)`，幂等 |
+| 预算释放 | `release_reservation`：清零 `estimated_cost` + `execution_events(budget_released)`，计算未用/超支 |
+| 并发预算控制 | `pg_advisory_xact_lock('cfap_budget','reserve')` + `executions/tasks FOR UPDATE` 串行化 check+reserve |
+| 超预算阻断 | Dispatcher 不认领：任务保持 `queued`（状态机不允许 `queued->failed`），写一次性 `budget_blocked` 任务事件 |
+| 预算使用记录 | 成本在 `cost_ledger`；预留/释放追加在 `execution_events`（含金额/时间/未用/超支） |
+
+### §7.3 成本治理（10/10）
+
+| 项目 | 实现与覆盖 |
+|---|---|
+| 模型用量记录 | `CostManager.record_usage`；EventWorker 既有 `model_usages` 落库 + `process_usage` |
+| 成本计算 | `calculate_cost`：`tokens / divisor × 单价`；默认每百万 token，`models.config.pricing_unit` 显式覆盖；价格 NULL 记 `known=False/unknown` |
+| Cost Ledger 落账 | `write_ledger` 幂等键 `derive_idempotency_key(usage_id, "llm_usage", pricing_version)`；EventWorker 自动落账 |
+| 执行成本查询 | `get_execution_cost`（预留/实际/账本/用量/成本类型） |
+| 任务成本查询 | `get_task_cost`（预算剩余/超限、按执行/模型/成本类型拆分） |
+| 模型成本统计 | `generate_cost_report` 按 `model` 过滤/分组 |
+| 每日成本统计 | `generate_cost_report({"period": "day"})` |
+| 每周成本统计 | `generate_cost_report({"period": "week"})` |
+| 历史成本对账 | `reconcile_execution_cost`：usage 汇总 vs ledger 汇总 vs execution/task actual_cost，返回差异、缺失/孤儿/未知定价 |
+| 成本异常告警 | `check_cost_alerts`：execution 阈值（pricing/env `CFAP_COST_ALERT_EXECUTION`）+ 任务超预算；返回 dict + `logging.warning` |
+
+### §7.4 人工审批（8/8）
+
+| 项目 | 实现与覆盖 |
+|---|---|
+| 执行前审批 | `pre_execution`：`pending_review -> queued`（approve）/ `rejected`（reject） |
+| 高风险工具审批 | `tool_permission` 明确标 `unavailable`（`ApprovalUnavailable`），不创建假审批记录 |
+| 执行结果验收 | `final_acceptance`：`awaiting_approval/completed -> accepted`；reject -> `rejected` 或 `retry_waiting`（按 policy） |
+| 审批记录持久化 | `approvals` 表仓储，pending -> 决定带状态守卫，不覆盖历史 |
+| 审批人记录 | `reviewed_by` + 任务事件 actor/event_data |
+| 审批理由记录 | `reason` 持久化 + 审批事件 `approval_approved/approval_rejected` |
+| 审批超时策略 | `created_at + timeout` 判定；`list_pending/expire_pending` 自动取消并写 `approval_expired`；过期直接审批抛 `ApprovalExpired` |
+| 拒绝后任务处理 | pre_execution -> rejected；final -> policy 指定 rejected/retry_waiting，重试耗尽回落 rejected |
+
+## 4. §7.5 可靠性测试（11/11）
+
+全部在 `tests/test_cfap_reliability.py`，使用内存 fake/本地 DB 测试事务，不联网、不真重启服务。
+
+| # | 项目 | 测试类 | 模拟方式 |
+|---:|---|---|---|
+| 1 | Dispatcher 崩溃恢复 | `DispatcherCrashRecoveryTests` | 提交后丢弃 Dispatcher 实例 + 过期租约，新实例接管同 Execution；提交前崩溃复用原 Execution |
+| 2 | Event Worker 崩溃恢复 | `EventWorkerCrashRecoveryTests` | 未处理事件持久化后新 Worker `process_pending`；处理中 mock 标记失败回滚后 `retry_failed_event` |
+| 3 | PostgreSQL 重启恢复 | `PostgreSQLRestartRecoveryTests` | `_OutageConn` 模拟连接中断抛 `OperationalError`；新连接验证库可用 + 既有状态由新 Dispatcher 继续收尾 |
+| 4 | OpenMA 重启恢复 | `OpenMARestartRecoveryTests` | fake adapter `get_execution` 抛 `RuntimeUnavailable` 保留状态，恢复后继续对账完成 |
+| 5 | Ollama 重启恢复 | `OllamaRestartRecoveryTests` | `set_model_health` 标记 unhealthy，ModelRouter 降级到备选模型；恢复后路由回归；Dispatcher 降级启动 |
+| 6 | 主机重启恢复 | `HostRestartRecoveryTests` | 全新 Manager/Dispatcher 实例 + 既有 DB 状态恢复未提交 Execution 并完成 |
+| 7 | 任务状态对账 | `TaskStateReconciliationTests` | task running / execution completed 由 Dispatcher 纠正为 completed；failed 路径纠正为 retry_waiting |
+| 8 | Session 状态对账 | `SessionStateReconciliationTests` | 删除 `agent_sessions` 映射后重启对账幂等补齐且不重复 |
+| 9 | 成本数据对账 | `CostDataReconciliationTests` | usage 与 ledger 一致；模拟只落 usage 未落账，对账报 missing 后 `process_usage` 补齐再通过 |
+| 10 | 事件重复消费 | `EventDuplicateConsumptionTests` | 重复 `receive_event` 去重、重复 `process_event` 幂等、同 `model_request_id` 不重复计量/落账 |
+| 11 | 事件丢失补偿 | `EventLossCompensationTests` | adapter `list_events` 返回未落库事件，`reconcile_events` 补齐并完成状态；重复对账全去重；runtime 不可用不丢状态 |
+
+## 5. 关键设计选择
+
+1. **预算预留不建表**
+   - 预留额持久化在已有列 `executions.estimated_cost`；
+   - 预留/释放生命周期追加到 `execution_events`：`budget_reserved` / `budget_released`，去重键 `cfap:budget_reserved:<execution_id>` / `cfap:budget_released:<execution_id>`；
+   - 有效预留 = 未终态 Execution 中「有 reserved 事件且无 released 事件」且 `estimated_cost > 0` 的合计；
+   - 释放时 `estimated_cost` 归零，未用额度与实际超支写入 released 事件 payload；
+   - 预留/释放审计放 `execution_events`（按执行归属、追加写入、天然幂等）；`task_events` 用于状态流转、审批审计与 `budget_blocked`。
+
+2. **全局预算配置来源**
+   - 优先级：构造参数 `config["global_budget_limit"]` > 环境变量 `CFAP_GLOBAL_BUDGET` > 不限制；
+   - 对比口径：`cost_ledger` 净额（含冲正负金额） + 当前有效预留；
+   - 未读取 `config/defaults.yaml`，避免与旧周报脚本耦合及依赖 YAML。
+
+3. **审批超时判定**
+   - `approvals` 无 timeout 列，按 `created_at + timeout_seconds` 计算；
+   - 来源优先级：任务 `approval_policy`（`<type>_timeout_seconds` / `approval_timeout_seconds` / `timeout_seconds`）> `config["timeouts"][type]` > `config["timeout_seconds"]` / `approval_timeout_seconds` > env `CFAP_APPROVAL_TIMEOUT_SECONDS` > 默认 86400s；显式 `None` 或 `<= 0` 禁用超时；
+   - `list_pending_approvals` / `expire_pending_approvals` 自动取消过期项（`status=cancelled` + `approval_expired` 事件）；对已过期审批直接 `approve/reject` 抛 `ApprovalExpired` 且不修改记录。
+
+4. **执行中审批标 unavailable 的理由**
+   - `tool_permission` / `execution_checkpoint` 需要 Runtime 在某次工具调用/检查点真实暂停并等待人工决定；
+   - OpenMA 虽有 `user.tool_confirmation` 事件，但 P4 未接入受控暂停边界，按 CFAP-03 §10.3 不应假设任意工具调用可暂停；
+   - 因此明确返回 `ApprovalUnavailable` 并在 `capabilities()` 中标记 `status="unavailable"` + 原因，不创建假审批记录。
+
+5. **成本定价口径**
+   - 默认 `per_1m_tokens`：`cost = input_tokens/1e6 × input_price + output_tokens/1e6 × output_price`（按任务书）；
+   - `models.config.pricing_unit` 显式配置时按该单位换算，与 ModelRouter 的 unit 归一化一致；
+   - `pricing_version`：`pricing["version"]` > `models.config.pricing_version` > `v1`；
+   - 价格缺失记 `known=False`（成本待核算），不写 ledger，后续可通过 `process_usage` 补算。
+
+6. **并发与阻断语义**
+   - `reserve_budget` 先取事务级 advisory lock 再锁 Execution/Task 行，`check + reserve` 原子化；
+   - Dispatcher 超预算不认领，任务保持 `queued`（符合状态机），写一次性 `budget_blocked` 事件；
+   - 预算检查异常时 fail-closed 并记录告警。
+
+## 6. 已知限制
+
+1. **多连接并发测试**：受测试外层事务回滚 + `task_events/cost_ledger` append-only 限制，未做真正多连接提交的并发测试；通过 advisory lock 调用断言 + 顺序可见性（第二次预留看到第一次预留并阻断）验证串行化语义。
+2. **PostgreSQL 重启模拟**：用连接中断包装器 + 新连接/NEW Manager 模拟，非真实重启服务。
+3. **预算预留不自动释放**：执行进入终态后有效预留不再计入（查询已过滤终态），但 `unused/overrun` 审计需要调用方显式调用 `release_reservation`（测试与接口已提供）。
+4. **全局预算为单标量**：不做周期/币种自动换算；`amount_base` 仅在配置 `exchange_rate` 时计算。
+5. **审批超时自动取消发生在扫描时**：`list_pending_approvals` / `expire_pending_approvals` 触发；直接 `approve/reject` 遇到过期只抛 `ApprovalExpired`，不顺手落取消记录。
+6. **执行中审批（tool_permission / execution_checkpoint）不可用**：待 Runtime 提供真实暂停边界后接入。
+7. **成本报表无游标分页**：只提供 `limit`，SQL 聚合后 Python 格式化。
