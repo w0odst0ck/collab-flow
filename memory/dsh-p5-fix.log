@@ -1,0 +1,89 @@
+## 1. 逐条对账表（59 条）
+
+### High（11 条，全部落实）
+
+| 编号 | 处理 | 说明 |
+|---|---|---|
+| [99] | 已修 | `deploy/compose.yaml` 不再用宿主 `CFAP_DATABASE_URL` 做插值；改用容器专用 `CFAP_DISPATCHER_DATABASE_URL`（空则由 entrypoint 用 `CFAP_PG_USER/PASSWORD/DB` 构造），口令不再重复硬编码 |
+| [100] | 已修 | 新增 `deploy/Dockerfile` + `deploy/requirements.txt`（安装 psycopg）、`PYTHONPATH=/app`；compose 改为 `build` 镜像，源码仍只读挂载 |
+| [101] | 已修 | `check_alerts` 按 `REQUIRED_SERVICES` 区分：必需服务 `critical`，Ollama 等可选服务降为 `warning`；`alerts` CLI 仅 critical 退出 1 |
+| [102] | 已修 | `docker-entrypoint.sh` 显式把 `CFAP_OPENMA_AGENT` / `CFAP_OPENMA_ENV` 转成 `--openma-agent` / `--openma-env`（未删除 ENV，因为 Dispatcher CLI 支持且宿主 `start.sh` 也这样用） |
+| [103] | 已修 | `restore_postgres` 探测目标表数量失败（`code != 0` 或解析失败）直接返回 `status=failed, stage=inspect_target`，不再当成 0 张表继续覆盖 |
+| [104] | 已修 | 新增 `_protected_database()`，生产库保护从 `CFAP_PG_DB`（回退 `cfap`）解析并大小写不敏感比较；`restore_postgres` 与 `drop_database` 共用 |
+| [105] | 已修 | `restore.sh` 在 shell 层用解析后的 `$PG_DB` 与 `--target-db` 做大小写不敏感比较，未 `--force` 直接拒绝；调用 Python 时同步 `CFAP_PG_DB="$PG_DB"` |
+| [106] | 已修 | `restore.sh` 在 `--execute` 前检查 Dispatcher 是否运行（有则拒绝）；打印 `[cfap] 恢复计划`；`--execute --force` 需交互输入 `YES` 或 `CFAP_RESTORE_CONFIRM=YES` |
+| [107] | 已修 | `health.sh` 不再做子串判定，改为 curl 取 HTTP 状态码 + Python 解析 JSON `status` 字段（`{ok,healthy,up}`）；`{"ok":false}` / `unhealthy` 不再误判 ✅ |
+| [108] | 已修 | `start.sh` 与 `compose.yaml` 的 PG18 数据卷统一挂载到 `/var/lib/postgresql`（不再挂 `.../data`） |
+| [109] | 已修 | `common.sh` 的 PID 校验拒绝 `0`/`1`，并通过 `/proc/<pid>/cmdline` 校验确实是 `python -m cfap.dispatcher`（排除 `--once`/`--health-check`、排除 zombie） |
+
+### Medium（48 条）
+
+| 编号 | 处理 | 说明 |
+|---|---|---|
+| [51] | 已修 | `migrate.py` 改用 `observability.get_logger/log_event`，`main()` 调用 `configure_logging()` |
+| [52] | 已修 | `configure_logging()` 幂等路径同步更新已有 handler 的 level/formatter |
+| [53] | 已修 | 24h 失败计数改用独立 `COUNT(*)`，`LIMIT 10` 仅作明细样本 |
+| [54] | 已修 | `monitoring.main()` 不再无条件 `collect_health`：`metrics` 不探测健康，`all` 由 `collect_all` 只采一次 |
+| [55] | 已修 | `metrics`/`alerts` 的 `db.connect()` 与采集加 try/except，输出 JSON 错误并返回非 0 |
+| [56] | 已修 | `backup.sh` 仅在调用方未传 `--backup-dir` 时补默认值；转发 `--pg-container/--pg-user/--pg-db` |
+| [57] | 已修 | `backup_artifacts` 单产物复制失败（`OSError`）记入 `skipped(copy_failed:...)`，不中断 manifest 写出 |
+| [58] | 已修 | `drop_database(force=True)` 支持显式生产库覆盖；`restore_postgres(..., force=True)` 可真正执行生产恢复；dry-run 预览不再被拒绝 |
+| [59] | 已修（受红线约束） | `deploy/.gitignore` 增加 `backups/`；`backup.sh` 对仓库内备份目录自检创建 `.gitignore`；根 `.gitignore` 不在允许改动目录（红线 1），且已有 `backups/.gitignore` 覆盖默认 `<repo>/backups` |
+| [60] | 已修 | `docker-entrypoint.sh` 先执行 `python -m cfap.migrate` 再启动 Dispatcher（全新卷自动建表） |
+| [61] | 已修 | compose 用独立 `CFAP_OPENMA_CONTAINER_URL`（默认 `host.docker.internal:8787`），不再复用宿主 `CFAP_OPENMA_URL=127.0.0.1` |
+| [62] | 已修 | `force=True` 移除 handler 时调用 `handler.close()`，避免 FD 泄漏 |
+| [63] | 已修 | `get_logger(service=...)` 返回 `_ServiceLoggerAdapter`，不再永久修改共享 logger 状态 |
+| [64] | 已修 | `TextFormatter` 对字段值和 message 做单行化/转义，阻止换行日志伪造 |
+| [65] | 已修 | `migrate` / `monitoring` / `backup` / `dispatcher` 的 CLI `main()` 均调用 `configure_logging()` |
+| [66] | 已修 | `restore.sh` 在 `cd "$ROOT"` 前把 `backup_file` / `openma_target` 转为绝对路径 |
+| [67] | 已修 | 同时给出 `--target-db` 与 `--openma-target` 直接报错退出 2 |
+| [68] | 已修 | manifest 增加 `partial_components` 与 `status=partial`；空 `--components` 抛 `BackupError` |
+| [69] | 已修 | `health.sh` 的 PostgreSQL 异常路径显式 `raise SystemExit(1)`，不再显示 ✅ |
+| [70] | 已修 | `health.sh` 所有 curl 加 `--noproxy 'localhost,127.0.0.1,::1'` |
+| [71] | 已修 | `health.sh` 的 `--json` 用 Python JSON 转义 mark/name/detail，detail 按字符截断并清洗控制字符 |
+| [72] | 已修 | `start.sh` 就绪探测改为容器内 TCP `pg_isready -h 127.0.0.1` + 宿主机 `tcp_probe`，等待窗口放宽到 60s |
+| [73] | 已修 | `start.sh` 启动后轮询 5s（每 0.5s）并用 `pid_alive` 识别 zombie，失败时打印日志尾部并清理 PID |
+| [74] | 已修 | `status.sh` 的 TCP 探测统一走 `common.sh::tcp_probe`，用 `timeout "$HEALTH_TIMEOUT"` 包裹 |
+| [75] | 已修 | `parse_url` 支持任意 scheme（http/https）、省略端口按 80/443、IPv6；并新增 `CFAP_PG_PORT` 探测 |
+| [76] | 已修 | `status.sh` 分开显示容器运行状态、`127.0.0.1:$PG_PORT` 可连接、`pg_isready` 就绪状态 |
+| [77] | 已修 | `backup.sh` 显式 `umask 077` + `chmod 700` 备份目录 |
+| [78] | 已修（受红线约束） | 同 [59]：`deploy/.gitignore` + `backup.sh` 自检生成/保留 `.gitignore`；根 `.gitignore` 未改 |
+| [79] | 已修 | `backup.sh` 把 stdout 清单 `tee` 到 `deploy/logs/backup_manifest_*.json`；校验 `status==ok` 且关键分量（默认 `postgres,openma`）为 `ok`，否则非 0 |
+| [80] | 已修 | `load_env()` 支持 `export KEY=`、裁剪 key/value 空白、非法行告警、同文件重复 key last-wins、保留既有环境变量 |
+| [81] | 已修 | `dispatcher_pid` 改为 PID 文件校验 + `pgrep` 候选逐个 `/proc/<pid>/cmdline` 校验，排除 `--once/--health-check` |
+| [82] | 已修（受红线约束） | 同 [59]/[78]；默认目录仍为 `<repo>/backups`，由已有 `backups/.gitignore` 与脚本自检覆盖 |
+| [83] | 已修 | `start.sh` 创建新容器前检测 Compose 管理的 `cfap-postgres`，存在则拒绝并给出 `CFAP_PG_CONTAINER/CFAP_PG_PORT` 指引 |
+| [84] | 已修 | `restore.sh` 拒绝 `--dry-run`/`--execute` 混用；`--force` 仅允许与 `--execute` 同用 |
+| [85] | 已修 | `stop.sh` 经 `list_dispatcher_pids` 校验身份后才发送信号 |
+| [86] | 已修 | SIGKILL 后轮询确认进程退出；仍存活则报错保留 PID 文件并退出 1 |
+| [87] | 已修 | `monitoring health` 退出码只看 `all_ok`（必需服务）；`--no-ollama` 不再影响退出码语义 |
+| [88] | 已修 | OpenSandbox 健康要求明确 `status ∈ {healthy,ok,up}`，空状态/非 JSON/`ready:false` 均判失败 |
+| [89] | 已修 | `health.sh` URL 去尾斜杠、接受任意 2xx、状态集与 `cfap.monitoring` 对齐 |
+| [90] | 已修 | `health.sh` 失败详情改为保留尾部（traceback 最后一行），按字符截断 |
+| [91] | 已修 | `start.sh` 构造 DSN 时用 `urllib.parse.quote` 对密码 percent-encode，并校验 user/db/port |
+| [92] | 已修 | `start.sh` 校验 `docker port ... 5432` 与 `$PG_PORT` 一致，并校验容器 `POSTGRES_USER`/`POSTGRES_DB` 与配置一致 |
+| [93] | 已修 | `start.sh` 用 `flock -n` 锁 `run/start.lock`，并给子进程 `9>&-` 避免长期持锁 |
+| [94] | 已修 | `status.sh` 区分「docker CLI 不存在」「Docker daemon 不可用」「容器确实不存在」 |
+| [95] | 已修 | `common.sh` 的所有派生变量改为 `${CFAP_*:-${已有值:-默认}}`，尊重环境/.env 预置值 |
+| [96] | 已修 | `stop.sh` 通过 `list_dispatcher_pids` 获取全部实例并全部停止，多实例时告警 |
+| [97] | 已修 | `stop.sh` 检测 `kill` 失败后用 `pid_alive` 区分已退出与权限不足，权限不足立即中止 |
+| [98] | 已修 | `start.sh` 新建容器加 `--label io.cfap=1`；`stop.sh --with-postgres` 对未标记容器要求确认或 `CFAP_STOP_FOREIGN_POSTGRES=YES` |
+
+---
+
+## 2. 测试结果
+
+- 新增回归测试文件：`tests/test_cfap_p5_ocr_fixes.py`（35 个用例，覆盖 Python 逻辑与 deploy 脚本/fake 可执行文件行为测试）
+- 完整命令：`~/venvs/cfap/bin/python -m unittest discover tests -p "test_cfap_*.py" -q`
+- 结果：**Ran 651 tests — OK (skipped=1)**（基线 616 + 新增 35，无新增失败）
+- 另外验证：`bash -n deploy/scripts/*.sh` 全部通过；`sh -n deploy/docker-entrypoint.sh` 通过；`docker compose -f deploy/compose.yaml config -q` 通过（仅校验，未启动任何容器）
+
+---
+
+## 3. 取舍说明
+
+1. **[59]/[78]/[82] 根 `.gitignore` 未改**：红线 1 限定只能改 `cfap/`、`deploy/`、`tests/`、`plan/cfap/`。已在 `deploy/.gitignore` 增加 `backups/`、在 `backup.sh` 中对仓库内备份目录自检创建 `.gitignore`，且仓库已有 `backups/.gitignore`（`*` / `!.gitignore`）覆盖默认目录。若后续放开范围，建议在根 `.gitignore` 增加 `backups/`。
+2. **[102] 未删除 `CFAP_OPENMA_ENV`**：Dispatcher CLI 实际支持 `--openma-env`，宿主 `start.sh` 也已使用；通过 entrypoint 显式转发比删除更完整地解决“注入了但没人读”的问题。
+3. **生产恢复路径**：保留“默认拒绝生产库”红线，但把文档里的 `--target-db cfap --execute --force` 做成真正可用 —— 需要 `--execute --force` + 显式确认 + Dispatcher 已停止；dry-run 预览生产库不再要求 `--force`。
+4. **[98] 既有容器无法追溯 ownership**：新容器带 `io.cfap=1`；既有 `cfap-postgres` 无标签时 `--with-postgres` 会要求确认，这是安全默认（不会静默停掉共享数据库）。
+5. **未执行 `docker compose up` / 未构建镜像**（遵守红线 5），也不存在新依赖引入：`psycopg` 是项目原有运行依赖，`deploy/requirements.txt` 只是容器内声明安装。未 commit/push，未动 git。

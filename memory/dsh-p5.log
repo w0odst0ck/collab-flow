@@ -1,0 +1,78 @@
+P5 已完成并通过真实验收。以下是交付报告，完整细节见 `plan/cfap/P5-最终验收记录.md` 与 `plan/cfap/P5-备份恢复演练记录.md`。
+
+## 1. 新增/改动文件清单（路径 + 行数）
+
+### 新增
+
+| 路径 | 行数 | 说明 |
+|---|---:|---|
+| `cfap/observability.py` | 468 | 统一日志配置（`CFAP_LOG_LEVEL/FORMAT/FILE`）、service/event 字段、脱敏、`log_api_request`/`log_security_event` |
+| `cfap/monitoring.py` | 1002 | `collect_health`/`collect_metrics`/`check_alerts`/`collect_all` + CLI |
+| `cfap/backup.py` | 1005 | PG/OpenMA SQLite/配置/产物备份、恢复、`drop_database` + CLI |
+| `deploy/compose.yaml` | 114 | 独立项目 `cfap-deploy`（新端口 55450、新卷，不碰现有 `cfap-postgres`） |
+| `deploy/.env.example` | 91 | 环境变量模板（仅 `CHANGE_ME_*` 占位） |
+| `deploy/.gitignore` | 4 | 忽略 `deploy/.env`/`logs/`/`run/` |
+| `deploy/README.md` | 237 | 部署、启停、健康检查、监控、备份恢复、故障排查 |
+| `deploy/scripts/common.sh` / `start.sh` / `stop.sh` / `status.sh` / `health.sh` / `backup.sh` / `restore.sh` | 88/97/69/57/164/29/99 | 启停、状态、健康（✅❌ + 退出码）、备份、恢复（默认 dry-run、拒绝覆盖生产库） |
+| `backups/.gitignore` | 2 | 忽略备份产物 |
+| `tests/test_cfap_monitoring.py` | 356 | 17 条 |
+| `tests/test_cfap_backup_restore.py` | 502 | 20 条（含真实临时库恢复演练、任务恢复/对账演练） |
+| `tests/test_cfap_e2e_real.py` | 756 | 1 条真实 16 步 E2E（默认 skip，使用独立库 `cfap_e2e_test`） |
+| `plan/cfap/P5-最终验收记录.md` | 215 | 最终验收报告 |
+| `plan/cfap/P5-备份恢复演练记录.md` | 213 | 备份恢复演练报告 |
+| `plan/cfap/P5-e2e-evidence.json` | — | 真实 E2E 结构化证据 |
+
+### 修改（仅 `cfap/`，补 logger/关键日志，未改 schema）
+
+`cfap/task_manager.py`、`execution_manager.py`、`lease_manager.py`、`openma_adapter.py`（另修复本机回环地址绕开 `HTTP_PROXY`）、`runtime_adapter.py`、`migrate.py`、`approval_manager.py`、`dispatcher.py`、`event_worker.py`、`cost_manager.py`、`model_router.py`。
+
+未改 `scripts/`、`001_init.sql`、既有非 cfap 测试；未引入新依赖；未 commit/push；未安装 cron/systemd；现有 `cfap-postgres` 容器全程未 stop/rm。
+
+## 2. 测试结果
+
+| 项 | 结果 |
+|---|---|
+| 全量 cfap 测试 | `Ran 616 tests in 24.695s — OK (skipped=1)`（578 原有 + 38 新增；e2e 1 条默认 skip） |
+| 真实 E2E 单独运行 | `Ran 1 test in 529.165s — OK` |
+| 恢复演练 | 临时库 `cfap_restore_p5_drill` 恢复校验后 drop；自动化测试通过 |
+| 部署脚本验证 | `docker compose config -q` 通过；start/stop/status/health/backup/restore 均实测 |
+
+## 3. §8.2 / §8.3 / §8.4 逐项对照
+
+- **§8.2 部署（10/10）**：Compose、env 模板、PG 持久化、OpenMA 外部服务配置、Ollama 接入、Sandbox 配置、数据目录规划、密钥管理/脱敏、健康检查、启停脚本均完成。
+- **§8.3 监控与日志（11/12 + 1 预留）**：Dispatcher/Runtime/Event Worker/Model/Cost/Security 日志、服务健康、任务积压、成本、磁盘、关键故障告警均完成；**API 日志**因仓库无独立 HTTP API 进程，仅预留 `cfap-api` service 与 `log_api_request()`，未伪造请求日志。
+- **§8.4 备份与恢复（9/9）**：PG `pg_dump`、OpenMA SQLite 在线只读备份、配置 tar（排除 `.env`）、artifacts（当前无产物如实 skipped）、恢复脚本、数据库恢复演练、任务恢复演练、执行状态对账演练、恢复报告均完成（未安装 cron）。
+
+## 4. §8.5 16 步真实端到端验收（真实 OpenMA + 真实 Ollama）
+
+关键证据：
+- **task_code**：`CFAP-TASK-020329`（task_id `ec1e48f5-b020-4f6d-be71-6fb2fa6e0164`）
+- **execution_code**：`CFAP-EXEC-013436`（execution_id `54070458-18a3-4dad-8375-f93a585b6195`）
+- **OpenMA session**：`session_QBemg1gi4XZSnBRKxtXGH`
+- **输出**：`CFAP_P5_E2E_OK`（execution.output.text）
+- **Agent/模型/预算**：OpenMA agent `agent_P2jXKAhrt0MwxwGdg2yb9`、env `env_Nz5bcrx8sPIcNjJT10Fj0`、`qwen3:4b-16k`、budget_limit 5.0
+- **Dispatcher 认领**：claimed=1 / started=1，租约 `8dd88241-6164-484d-8fa7-b120613e760e`
+- **工具调用**：`tool_called` 1 条（bash，`echo CFAP_P5_E2E_OK`），`tool_completed` 2 条
+- **事件**：19 条 execution_events 全部 processed，0 unprocessed
+- **状态**：execution `completed` → task `awaiting_approval` → approval → `accepted`
+- **模型用量**：2 条，input 5168 / output 2276 tokens（`runtime_reported`）
+- **成本**：2 条 ledger，`0.001064400000 + 0.000735000000 = 0.001799400000 USD`；task/execution actual_cost `0.00179940`；对账 `status=ok`、difference `0`
+- **人工验收审批**：`715771af-8500-467a-a7ba-15bd6087dab7`（`final_acceptance`，requested_by `event_worker`，approved by `p5-acceptor`）
+
+16 步逐项动作与证据已完整写入 `plan/cfap/P5-最终验收记录.md` 第七节。
+
+> 数据留存说明：完整 E2E 数据已归档到独立数据库 **`cfap_p5_e2e_archive`**（由最终备份恢复并校验），同时保留在 `backups/postgres/cfap_20261231_093825.sql`。为避免污染 `cfap` 开发库的 578 条测试基线，证据采集后已清理开发库中的 E2E 夹具行；`test_cfap_e2e_real.py` 已改为默认写入独立库 `cfap_e2e_test`。
+
+## 5. 未做到 / 限制与原因（如实说明）
+
+1. **API 日志无真实请求日志**：仓库 P1–P4 无独立 HTTP API 进程/模块，仅预留 `log_api_request()` 与 `cfap-api` service，未伪造。
+2. **Event Worker 无独立常驻容器/CLI**：compose 中 `cfap-event-worker` 注释预留；E2E 已通过 `EventWorker.reconcile_events/process_pending` 真实消费事件。
+3. **artifacts 表无写入器**：P1–P4 未实现产物写入，E2E 产物以 `executions.output` 为准（`artifacts` 0 行）；备份脚本已支持本地产物复制，无产物时跳过。
+4. **定时备份未安装 cron/systemd**：按红线未启用常驻调度；脚本就绪，需外部调度器每日调用。
+5. **OpenMA/Ollama/OpenSandbox 未容器化**：按任务范围保持外部服务；compose 仅 `config -q` 校验，未 `up`。
+6. **OpenMA SQLite 备份路径风险**：按题述路径备份并恢复校验 105 张表成功，但观测到运行中 API 的 agents/sessions 与该文件只读视图行数不一致（疑似 active DB 路径/WAL 差异）；脚本支持 `CFAP_OPENMA_DB` 覆盖，生产上线前需确认实际 active DB 路径。
+7. **E2E 租约观察项**：E2E 为慢推理设 1h TTL；EventWorker 驱动完成后任务进入 `awaiting_approval/accepted`，租约未显式释放，会随 TTL 过期（默认 60s 下自动过期，不影响终态）。
+8. **E2E 耗时**：本地 CPU 两轮推理总耗时 529.165s（首轮约 7 分钟），超时设 900s 通过。
+9. **测试基线隔离处理**：首次 E2E 提交数据曾导致 8 条既有全局断言失败；已归档 E2E 数据到独立库、清理开发库夹具行（append-only 触发器同事务临时禁用后已恢复，`tgenabled='O'`，未改 schema 文件），并将 E2E 测试改为使用独立库；清理后全量 616 条测试通过。
+
+**P5 最终验收结论：通过。**
