@@ -13,6 +13,7 @@ import os
 import sys
 import unittest
 import urllib.parse
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -1088,6 +1089,230 @@ class OpenMAAdapterDispatcherIntegrationTests(CfapDBTestCase):
                 agent_id=self.agent_id,
                 runtime_session_id="",
             )
+
+
+
+
+# ---------------------------------------------------------------------------
+# H-16 / M-11 / M-12：分页与「不存在」语义修复
+# ---------------------------------------------------------------------------
+
+
+class OpenMAPaginationFixTests(OpenMAAdapterTestBase):
+    def _register_session_list_with_target_on_second_page(self):
+        def handler(entry):
+            page = entry["query"].get("page", [None])[0]
+            if page is None:
+                return (
+                    200,
+                    {
+                        "data": [
+                            {
+                                "id": "session_other",
+                                "status": "idle",
+                                "metadata": {"cfap_execution_id": "exec-other"},
+                            }
+                        ],
+                        "next_page": "sess_p2",
+                    },
+                )
+            if page == "sess_p2":
+                return (
+                    200,
+                    {
+                        "data": [
+                            {
+                                "id": SESSION_ID,
+                                "status": "idle",
+                                "metadata": {"cfap_execution_id": "exec-uuid-1"},
+                            }
+                        ],
+                        "next_page": None,
+                    },
+                )
+            return (200, {"data": [], "next_page": None})
+
+        self.transport.add("GET", "/v1/sessions", handler)
+
+    def test_h16_find_execution_paginates_events_to_oldest_page(self):
+        self.transport.add(
+            "GET",
+            "/v1/sessions",
+            (
+                200,
+                {
+                    "data": [
+                        {
+                            "id": SESSION_ID,
+                            "status": "idle",
+                            "metadata": {"cfap_execution_id": "exec-uuid-1"},
+                        }
+                    ]
+                },
+            ),
+        )
+
+        def events_handler(entry):
+            page = entry["query"].get("page", [None])[0]
+            if page is None:
+                return (
+                    200,
+                    {
+                        "data": [{"id": "m1", "type": "agent.message"}],
+                        "next_page": "ev_p2",
+                    },
+                )
+            if page == "ev_p2":
+                return (
+                    200,
+                    {
+                        "data": [{"id": "u1", "type": "user.message"}],
+                        "next_page": None,
+                    },
+                )
+            return (200, {"data": [], "next_page": None})
+
+        self.transport.add(
+            "GET", f"/v1/sessions/{SESSION_ID}/events", events_handler
+        )
+        found = self.adapter.find_execution({"execution_id": "exec-uuid-1"})
+        self.assertEqual(found["runtime_execution_id"], SESSION_ID)
+        calls = self.transport.calls("GET", f"/v1/sessions/{SESSION_ID}/events")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0]["query"].get("order"), ["desc"])
+        self.assertEqual(calls[1]["query"].get("page"), ["ev_p2"])
+
+    def test_h16_find_execution_raises_when_event_pages_exhausted(self):
+        self.transport.add(
+            "GET",
+            "/v1/sessions",
+            (
+                200,
+                {
+                    "data": [
+                        {
+                            "id": SESSION_ID,
+                            "status": "idle",
+                            "metadata": {"cfap_execution_id": "exec-uuid-1"},
+                        }
+                    ]
+                },
+            ),
+        )
+
+        def events_handler(entry):
+            return (
+                200,
+                {
+                    "data": [{"id": "m1", "type": "agent.message"}],
+                    "next_page": "more",
+                },
+            )
+
+        self.transport.add(
+            "GET", f"/v1/sessions/{SESSION_ID}/events", events_handler
+        )
+        with mock.patch("cfap.openma_adapter.MAX_EVENT_PAGES", 2):
+            with self.assertRaises(RuntimeUnavailable):
+                self.adapter.find_execution({"execution_id": "exec-uuid-1"})
+
+    def test_h16_find_execution_treats_running_session_as_submitted(self):
+        self.transport.add(
+            "GET",
+            "/v1/sessions",
+            (
+                200,
+                {
+                    "data": [
+                        {
+                            "id": SESSION_ID,
+                            "status": "running",
+                            "metadata": {"cfap_execution_id": "exec-uuid-1"},
+                        }
+                    ]
+                },
+            ),
+        )
+        self.transport.add(
+            "GET", f"/v1/sessions/{SESSION_ID}/events", (200, {"data": []})
+        )
+        found = self.adapter.find_execution({"execution_id": "exec-uuid-1"})
+        self.assertEqual(found["runtime_execution_id"], SESSION_ID)
+
+    def test_h16_find_execution_idle_without_user_message_is_absent(self):
+        self.transport.add(
+            "GET",
+            "/v1/sessions",
+            (
+                200,
+                {
+                    "data": [
+                        {
+                            "id": SESSION_ID,
+                            "status": "idle",
+                            "metadata": {"cfap_execution_id": "exec-uuid-1"},
+                        }
+                    ]
+                },
+            ),
+        )
+        self.transport.add(
+            "GET", f"/v1/sessions/{SESSION_ID}/events", (200, {"data": []})
+        )
+        self.assertIsNone(
+            self.adapter.find_execution({"execution_id": "exec-uuid-1"})
+        )
+
+    def test_m11_create_session_paginates_session_list(self):
+        self._register_session_list_with_target_on_second_page()
+        result = self.adapter.create_session(self.request_for())
+        self.assertEqual(result["runtime_session_id"], SESSION_ID)
+        self.assertTrue(result["idempotent_replay"])
+        calls = self.transport.calls("GET", "/v1/sessions")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1]["query"].get("page"), ["sess_p2"])
+
+    def test_m11_find_session_raises_when_page_cap_hit(self):
+        def handler(entry):
+            return (
+                200,
+                {
+                    "data": [
+                        {
+                            "id": "session_other",
+                            "status": "idle",
+                            "metadata": {"cfap_execution_id": "other"},
+                        }
+                    ],
+                    "next_page": "more",
+                },
+            )
+
+        self.transport.add("GET", "/v1/sessions", handler)
+        with mock.patch("cfap.openma_adapter.MAX_SESSION_PAGES", 2):
+            with self.assertRaises(RuntimeUnavailable):
+                self.adapter._find_session_by_execution("exec-uuid-1")
+
+    def test_m12_list_events_page_exposes_next_cursor(self):
+        self.transport.add(
+            "GET",
+            f"/v1/sessions/{SESSION_ID}/events",
+            (
+                200,
+                {
+                    "data": [{"id": "e1", "type": "user.message"}],
+                    "next_page": "cursor_2",
+                },
+            ),
+        )
+        page = self.adapter.list_events_page(SESSION_ID)
+        self.assertEqual(page["events"], [{"id": "e1", "type": "user.message"}])
+        self.assertEqual(page["next_cursor"], "cursor_2")
+        # list_events 仍返回单页原始事件列表（保持旧接口）
+        self.assertEqual(
+            self.adapter.list_events(SESSION_ID),
+            [{"id": "e1", "type": "user.message"}],
+        )
 
 
 if __name__ == "__main__":

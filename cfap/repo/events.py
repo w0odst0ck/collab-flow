@@ -2,8 +2,9 @@
 
 两类事件均为追加写入：
 - task_events 不允许 UPDATE/DELETE（DDL 中有 append-only 触发器兜底）。
-- execution_events 仅允许把 processed / processed_at 从 False 单向标记为 True
-  （DDL 触发器同样拒绝 TRUE -> FALSE 与清空 processed_at），
+- execution_events 仅允许更新 processed / processed_at：processed 只能从
+  False 单向标记为 True（DDL 触发器拒绝 TRUE -> FALSE 与清空 processed_at）；
+  未处理事件可用 processed_at 记录「下次允许重试时间」（M-14 退避）。
   并接受 (execution_id, runtime_event_id) 唯一去重。
 """
 
@@ -134,11 +135,38 @@ def mark_execution_event_processed(
     return ExecutionEvent.from_row(row) if row else None
 
 
+def set_execution_event_retry_at(
+    conn, event_id, *, retry_at: datetime
+) -> ExecutionEvent | None:
+    """为尚未处理的事件写入退避时间（只改 processed_at，DDL 允许）。
+
+    M-14：失败事件保持 `processed=FALSE` 可重试，但把 `processed_at` 设为下一次
+    允许重试的时间；`list_unprocessed_execution_events` 会跳过尚未到期的行，
+    避免失败事件死占队头。注意 `processed` 仍为 FALSE，`mark_*_processed` 成功时
+    会把 processed_at 覆盖为实际处理时间。
+    """
+    row = conn.execute(
+        "UPDATE execution_events SET processed_at = %s "
+        "WHERE id = %s AND processed = FALSE RETURNING *",
+        (retry_at, as_uuid(event_id, "event_id")),
+    ).fetchone()
+    return ExecutionEvent.from_row(row) if row else None
+
+
 def get_execution_event_by_runtime_id(conn, execution_id, runtime_event_id: str) -> ExecutionEvent | None:
     row = conn.execute(
         "SELECT * FROM execution_events WHERE execution_id = %s AND runtime_event_id = %s",
         (as_uuid(execution_id, "execution_id"), runtime_event_id),
     ).fetchone()
+    return ExecutionEvent.from_row(row) if row else None
+
+
+def get_execution_event(conn, event_id, *, for_update: bool = False) -> ExecutionEvent | None:
+    """按主键读取 Execution 事件；`for_update=True` 时加行锁（EventWorker 消费用）。"""
+    sql = "SELECT * FROM execution_events WHERE id = %s"
+    if for_update:
+        sql += " FOR UPDATE"
+    row = conn.execute(sql, (as_uuid(event_id, "event_id"),)).fetchone()
     return ExecutionEvent.from_row(row) if row else None
 
 
@@ -151,10 +179,43 @@ def list_execution_events(conn, execution_id, *, limit: int = 200) -> list[Execu
     return [ExecutionEvent.from_row(r) for r in rows]
 
 
-def list_unprocessed_execution_events(conn, *, limit: int = 100) -> list[ExecutionEvent]:
+def list_recent_execution_events(
+    conn, execution_id, *, limit: int = 200
+) -> list[ExecutionEvent]:
+    """返回该 Execution **最新** 的 `limit` 条事件（按时间正序返回）。
+
+    M-8：`list_execution_events` 取最旧的 n 条，而终态/当前 turn 判定需要最新端。
+    先按 `received_at DESC, id DESC` 取最新 n 条，再在 Python 里反转成时间正序。
+    """
     rows = conn.execute(
-        "SELECT * FROM execution_events WHERE processed = FALSE "
-        "ORDER BY received_at ASC, id ASC LIMIT %s",
-        (limit,),
+        "SELECT * FROM execution_events WHERE execution_id = %s "
+        "ORDER BY received_at DESC, id DESC LIMIT %s",
+        (as_uuid(execution_id, "execution_id"), limit),
     ).fetchall()
+    events = [ExecutionEvent.from_row(r) for r in rows]
+    events.reverse()
+    return events
+
+
+def list_unprocessed_execution_events(
+    conn, *, limit: int = 100, execution_id=None, now: datetime | None = None
+) -> list[ExecutionEvent]:
+    """列出未处理事件（`execution_id` 给定时只取该 Execution 的事件）。
+
+    M-14：失败事件可能把 `processed_at` 设为下一次允许重试的时间（退避），
+    查询时跳过尚未到期的行；`processed_at IS NULL` 或已到期的事件才返回。
+    """
+    if now is None:
+        now = utcnow()
+    sql = (
+        "SELECT * FROM execution_events WHERE processed = FALSE "
+        "AND (processed_at IS NULL OR processed_at <= %s)"
+    )
+    params: list[Any] = [now]
+    if execution_id is not None:
+        sql += " AND execution_id = %s"
+        params.append(as_uuid(execution_id, "execution_id"))
+    sql += " ORDER BY received_at ASC, id ASC LIMIT %s"
+    params.append(limit)
+    rows = conn.execute(sql, params).fetchall()
     return [ExecutionEvent.from_row(r) for r in rows]

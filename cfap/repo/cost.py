@@ -99,6 +99,22 @@ def get_model_usage(conn, usage_id) -> ModelUsage | None:
     return ModelUsage.from_row(row) if row else None
 
 
+def get_model_usage_by_provider_request_id(
+    conn, execution_id, provider_request_id: str
+) -> ModelUsage | None:
+    """按 (execution_id, provider_request_id) 精确查单条用量（M-9 去重热路径）。
+
+    不依赖全表扫描；`provider_request_id` 为空时直接返回 None。
+    """
+    if not isinstance(provider_request_id, str) or not provider_request_id:
+        return None
+    row = conn.execute(
+        "SELECT * FROM model_usages WHERE execution_id = %s AND provider_request_id = %s LIMIT 1",
+        (as_uuid(execution_id, "execution_id"), provider_request_id),
+    ).fetchone()
+    return ModelUsage.from_row(row) if row else None
+
+
 def list_model_usages(conn, *, execution_id=None, model_id=None, limit: int = 200) -> list[ModelUsage]:
     where: list[str] = []
     params: list[Any] = []

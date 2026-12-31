@@ -85,6 +85,11 @@ _SESSION_RUNNING_STATUSES = frozenset({"running", "rescheduling"})
 
 # 事件默认页大小（OpenMA 默认 20，这里放大到 50 以便一次拿到收尾事件）
 _DEFAULT_EVENT_PAGE_SIZE = 50
+# 会话列表页大小（OpenMA /v1/sessions 单页上限 100）
+_DEFAULT_SESSION_PAGE_SIZE = 100
+# 分页扫描上限（防止无限循环；命中上限视为「无法确认」而不是「确认不存在」）
+MAX_SESSION_PAGES = 50
+MAX_EVENT_PAGES = 50
 
 
 class OpenMARuntimeCapabilities:
@@ -305,29 +310,41 @@ class OpenMAAdapter(RuntimeAdapter):
     def _find_session_by_execution(self, execution_id: str) -> dict | None:
         """按 metadata.cfap_execution_id 在已有 session 里找（幂等复用）。
 
-        只扫一页（limit=100）+ include_archived=true（任务书约定：简单做）。
+        M-11：沿 OpenMA 的 `next_page` 游标分页直到翻完，确保返回 None 真的等于
+        「找过了没有」。翻到 `MAX_SESSION_PAGES` 仍未扫完时抛 `RuntimeUnavailable`
+        （无法确认），由调用方保持可对账状态而不是误判为不存在。
         """
-        payload = self._request(
-            "GET",
-            "/v1/sessions",
-            query={
-                "limit": 100,
+        page = None
+        for _ in range(MAX_SESSION_PAGES):
+            query: dict[str, Any] = {
+                "limit": _DEFAULT_SESSION_PAGE_SIZE,
                 "include_archived": "true",
                 "order": "desc",
-            },
+            }
+            if page is not None:
+                query["page"] = page
+            payload = self._request("GET", "/v1/sessions", query=query)
+            data = payload.get("data") if isinstance(payload, Mapping) else None
+            if not isinstance(data, list):
+                raise RuntimeRequestFailed(
+                    f"OpenMA 查询 session 列表返回非数组: {_brief(payload)}",
+                    details=payload,
+                )
+            for session in data:
+                if not isinstance(session, Mapping):
+                    continue
+                metadata = session.get("metadata") or {}
+                if not isinstance(metadata, Mapping):
+                    continue
+                if str(metadata.get("cfap_execution_id")) == str(execution_id):
+                    return dict(session)
+            next_page = _next_page_token(payload, page)
+            if next_page is None:
+                return None
+            page = next_page
+        raise RuntimeUnavailable(
+            f"OpenMA session 分页超过上限 {MAX_SESSION_PAGES} 页，无法确认 execution {execution_id} 是否存在"
         )
-        data = payload.get("data") if isinstance(payload, Mapping) else None
-        if not isinstance(data, list):
-            return None
-        for session in data:
-            if not isinstance(session, Mapping):
-                continue
-            metadata = session.get("metadata") or {}
-            if not isinstance(metadata, Mapping):
-                continue
-            if str(metadata.get("cfap_execution_id")) == str(execution_id):
-                return dict(session)
-        return None
 
     # ------------------------------------------------------------------ RuntimeAdapter：健康检查
     def health_check(self) -> bool:
@@ -413,6 +430,84 @@ class OpenMAAdapter(RuntimeAdapter):
         result = dict(payload)
         result["runtime_session_id"] = session_id
         return result
+
+    def find_execution(self, request) -> dict | None:
+        """按 `metadata.cfap_execution_id` 查找已提交的运行时执行（响应丢失对账）。
+
+        - 先查内部缓存，再分页查 `GET /v1/sessions`（按 metadata.cfap_execution_id）。
+        - 分页扫描事件流（新->旧）确认 `user.message`（turn 已提交）；翻完仍无
+          `user.message` 且 session 非 running/rescheduling 时返回 None，让
+          Dispatcher 用同一个 Execution 重试 `start_execution`。
+        - 查询失败 / 分页超过上限时向上抛 `RuntimeUnavailable` /
+          `RuntimeRequestFailed`（不可确认 ≠ 不存在），由 Dispatcher 保持可对账
+          状态而不是重复提交。
+        """
+        req = self._require_mapping(request, "find_execution")
+        execution_id = req.get("execution_id")
+        if execution_id is None or str(execution_id).strip() == "":
+            return None
+        session_id = self._recall_session(execution_id)
+        session_status: str | None = None
+        if session_id is None:
+            existing = self._find_session_by_execution(str(execution_id))
+            if not isinstance(existing, Mapping) or not existing.get("id"):
+                return None
+            session_id = str(existing["id"])
+            session_status = str(existing.get("status") or "").strip().lower()
+            self._remember_session(execution_id, session_id)
+        try:
+            has_turn = self._session_has_user_message(session_id)
+        except RuntimeRequestFailed as exc:
+            if exc.status_code == 404:
+                return None
+            raise
+        # H-16：事件流里没有 user.message 时，若 session 正在运行也说明 turn 已提交；
+        # 只有「翻完所有页仍无 user.message 且 session 非运行态」才确认未提交。
+        if not has_turn and session_status not in _SESSION_RUNNING_STATUSES:
+            return None
+        return {
+            "runtime_execution_id": session_id,
+            "runtime_session_id": session_id,
+            "status": "submitted",
+            "idempotent_replay": True,
+        }
+
+    def _session_has_user_message(self, session_id: str) -> bool:
+        """H-16：分页扫描事件（新->旧）确认是否存在 user.message。
+
+        `user.message` 是 session 最老的事件之一，只取最新一页会漏判。按
+        `next_page` 游标一直翻到旧页；命中 `MAX_EVENT_PAGES` 仍未找到时抛
+        `RuntimeUnavailable`（无法确认，不能回答「不存在」）。
+        """
+        page = None
+        for _ in range(MAX_EVENT_PAGES):
+            query: dict[str, Any] = {
+                "limit": _DEFAULT_EVENT_PAGE_SIZE,
+                "order": "desc",
+                "types[]": "user.message",
+            }
+            if page is not None:
+                query["page"] = page
+            payload = self._request(
+                "GET", self._session_path(session_id, "/events"), query=query
+            )
+            data = payload.get("data") if isinstance(payload, Mapping) else None
+            if not isinstance(data, list):
+                raise RuntimeRequestFailed(
+                    f"OpenMA 查询事件返回非数组: {_brief(payload)}", details=payload
+                )
+            if any(
+                isinstance(event, Mapping) and event.get("type") == "user.message"
+                for event in data
+            ):
+                return True
+            next_page = _next_page_token(payload, page)
+            if next_page is None:
+                return False
+            page = next_page
+        raise RuntimeUnavailable(
+            f"OpenMA 事件分页超过上限 {MAX_EVENT_PAGES} 页，无法确认 session {session_id} 是否已提交 turn"
+        )
 
     # ------------------------------------------------------------------ RuntimeAdapter：执行（= session turn）
     def start_execution(self, request) -> dict:
@@ -693,8 +788,12 @@ class OpenMAAdapter(RuntimeAdapter):
         }
 
     # ------------------------------------------------------------------ 可选能力
-    def list_events(self, runtime_execution_id, cursor=None) -> list:
-        """拉取 session 事件（原始 dict 列表）。`cursor` 对应 OpenMA `page` 参数。"""
+    def list_events_page(self, runtime_execution_id, cursor=None) -> dict:
+        """拉取一页 session 事件并返回 `{events, next_cursor}`。
+
+        M-12：把 OpenMA 的 `next_page` 游标透出给调用方（EventWorker 循环翻页），
+        避免只拿第一页 100 条却报告全量成功。
+        """
         if not isinstance(runtime_execution_id, str) or not runtime_execution_id.strip():
             raise ValidationError("runtime_execution_id 必须是非空字符串")
         session_id = runtime_execution_id.strip()
@@ -711,7 +810,14 @@ class OpenMAAdapter(RuntimeAdapter):
             raise RuntimeRequestFailed(
                 f"OpenMA 查询事件返回非数组: {_brief(payload)}", details=payload
             )
-        return list(data)
+        next_cursor = payload.get("next_page") if isinstance(payload, Mapping) else None
+        if not isinstance(next_cursor, str) or not next_cursor:
+            next_cursor = None
+        return {"events": list(data), "next_cursor": next_cursor}
+
+    def list_events(self, runtime_execution_id, cursor=None) -> list:
+        """拉取 session 事件（原始 dict 列表）。`cursor` 对应 OpenMA `page` 参数。"""
+        return self.list_events_page(runtime_execution_id, cursor=cursor)["events"]
 
     def get_usage(self, runtime_execution_id) -> dict:
         """读取用量：优先 session.usage 字段，缺失时回退到 session.usage 事件。"""
@@ -787,6 +893,22 @@ class OpenMAAdapter(RuntimeAdapter):
 # ---------------------------------------------------------------------------
 # 模块级小工具
 # ---------------------------------------------------------------------------
+
+
+def _next_page_token(payload: Any, current_page: Any) -> str | None:
+    """取下一页游标：优先 OpenMA `next_page`；兼容 `next_cursor` 与 `has_more`。"""
+    if not isinstance(payload, Mapping):
+        return None
+    token = payload.get("next_page") or payload.get("next_cursor")
+    if isinstance(token, str) and token:
+        return token
+    if payload.get("has_more") is True:
+        try:
+            current = int(current_page) if isinstance(current_page, str) and current_page.isdigit() else 1
+        except (TypeError, ValueError):
+            current = 1
+        return str(current + 1)
+    return None
 
 
 def _brief(payload: Any, *, limit: int = 300) -> str:

@@ -62,9 +62,38 @@ class RuntimeAdapter(ABC):
         """取消运行时执行。"""
 
     # ------------------------------------------------------------------ 可选能力
+    def find_execution(self, request) -> dict | None:
+        """可选：按 `request` 的 `idempotency_key` / `execution_id` 查找已存在的运行时执行。
+
+        用于「已接受但响应丢失」场景的提交前/失败后对账：返回至少包含
+        `runtime_execution_id` 的 dict；确认不存在返回 None；无法确认时应抛异常
+        （调用方据此保持可对账状态而不是盲目失败重试）。默认实现返回 None。
+        """
+        return None
+
     def list_events(self, runtime_execution_id, cursor=None) -> list:
         """可选：按游标拉取运行时事件（P2 Event Worker 使用）。默认空列表。"""
         return []
+
+    def list_events_page(self, runtime_execution_id, cursor=None) -> dict:
+        """可选：拉取一页运行时事件，返回 `{"events": [...], "next_cursor": ...}`。
+
+        默认实现把 `list_events` 的结果包成一页且无后续游标（不翻页）；
+        具备分页能力的 Adapter（如 OpenMA）可覆盖以透出 `next_cursor`。
+        """
+        raw = self.list_events(runtime_execution_id, cursor=cursor)
+        if isinstance(raw, Mapping):
+            if isinstance(raw.get("events"), list):
+                events = list(raw["events"])
+            elif isinstance(raw.get("data"), list):
+                events = list(raw["data"])
+            else:
+                events = []
+            next_cursor = raw.get("next_cursor") or raw.get("next_page")
+            if not isinstance(next_cursor, str) or not next_cursor:
+                next_cursor = None
+            return {"events": events, "next_cursor": next_cursor}
+        return {"events": list(raw or []), "next_cursor": None}
 
     def get_events(self, runtime_execution_id, cursor=None) -> list:
         """`list_events` 的别名（任务书中的可选方法名）。"""
@@ -287,6 +316,30 @@ class StubRuntimeAdapter(RuntimeAdapter):
             return {
                 "runtime_execution_id": runtime_execution_id,
                 "status": record.status,
+            }
+
+    def find_execution(self, request) -> dict | None:
+        """按 `idempotency_key`（优先）或 `execution_id` 查已存在的运行时执行。"""
+        if not isinstance(request, Mapping):
+            return None
+        raw_key = request.get("idempotency_key")
+        key = raw_key if isinstance(raw_key, str) and raw_key else None
+        execution_id = request.get("execution_id")
+        with self._lock:
+            record = None
+            if key is not None and key in self._by_idempotency_key:
+                record = self._executions.get(self._by_idempotency_key[key])
+            if record is None and execution_id is not None:
+                for candidate in self._executions.values():
+                    if str((candidate.request or {}).get("execution_id")) == str(execution_id):
+                        record = candidate
+                        break
+            if record is None:
+                return None
+            return {
+                "runtime_execution_id": record.runtime_execution_id,
+                "status": record.status,
+                "idempotent_replay": True,
             }
 
     def get_execution(self, runtime_execution_id) -> dict:

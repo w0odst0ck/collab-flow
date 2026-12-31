@@ -806,6 +806,17 @@ class Dispatcher:
             if execution.status == "created":
                 if self.config.dry_run:
                     return execution
+                # 先按幂等键/execution_id 查 runtime 是否已经有这次执行（「已接受但
+                # 响应丢失」/ 提交后崩溃对账）：找到就接管，不重复提交。
+                found = self._lookup_runtime_execution(task, execution, lease_token, result)
+                if found is _RUNTIME_UNAVAILABLE:
+                    # runtime 不可达：保留 created 等待下一轮对账，不盲目失败重试
+                    self._maybe_timeout(task, execution, result)
+                    return self.executions.get_execution(execution.id)
+                if found is not None:
+                    if orphan and task.id not in result.reconciled:
+                        result.reconciled.append(task.id)
+                    return found
                 # 确认未提交：复用该 Execution 重新发起（不新建）
                 started = self._start_execution(task, execution, lease_token, result)
                 if started is not None and orphan and task.id not in result.reconciled:
@@ -1231,53 +1242,56 @@ class Dispatcher:
             )
         return current
 
-    def _start_execution(
+    def _lookup_runtime_execution(
         self,
         task: Task,
         execution: Execution,
         lease_token,
         result: DispatchResult,
-    ) -> Execution | None:
-        if self.config.dry_run:
-            return execution
+    ) -> Execution | None | object:
+        """按幂等键 / execution_id 查 runtime 是否已有这次执行。
+
+        返回：
+        - 找到：接管成功的 Execution（写入 runtime_execution_id / 推进状态）
+        - 确认不存在：None（adapter 明确返回 None 或空 mapping）
+        - 无法确认（adapter 查询失败 / 返回非空但缺少 runtime id 的 mapping /
+          非法结构）：`_RUNTIME_UNAVAILABLE`
+
+        M-5：只有空 mapping 才算「不存在」；非空但缺 runtime_execution_id /
+        runtime_session_id 视为不可确认，避免调用方误以为未提交而再次提交。
+        """
         request = self._build_start_request(task, execution)
+        lookup = getattr(self.adapter, "find_execution", None)
+        if lookup is None:
+            return None
         try:
-            response = self.adapter.start_execution(request)
-        except Exception as exc:  # noqa: BLE001 - 提交失败按失败重试路径处理
-            message = str(exc) or exc.__class__.__name__
-            failed = self._fail_execution(
-                execution, "START_FAILED", message, lease_token=lease_token
-            )
-            self._apply_task_failure(
-                task,
-                error_code="START_FAILED",
-                error_message=message,
-                execution=failed,
-                lease_token=lease_token,
-                result=result,
-                orphan=False,
-            )
-            return failed
-
-        runtime_execution_id = (
-            response.get("runtime_execution_id") if isinstance(response, Mapping) else None
-        )
+            response = lookup(request)
+        except Exception:  # noqa: BLE001 - 查询失败视为无法确认，保留可对账状态
+            return _RUNTIME_UNAVAILABLE
+        if response is None:
+            return None
+        if not isinstance(response, Mapping):
+            return _RUNTIME_UNAVAILABLE
+        if len(response) == 0:
+            return None
+        runtime_execution_id = response.get("runtime_execution_id")
         if not isinstance(runtime_execution_id, str) or not runtime_execution_id:
-            message = f"adapter.start_execution 返回无效结果: {response!r}"
-            failed = self._fail_execution(
-                execution, "START_RESPONSE_INVALID", message, lease_token=lease_token
-            )
-            self._apply_task_failure(
-                task,
-                error_code="START_RESPONSE_INVALID",
-                error_message=message,
-                execution=failed,
-                lease_token=lease_token,
-                result=result,
-                orphan=False,
-            )
-            return failed
+            runtime_execution_id = response.get("runtime_session_id")
+        if not isinstance(runtime_execution_id, str) or not runtime_execution_id:
+            return _RUNTIME_UNAVAILABLE
+        return self._finish_started_execution(
+            task, execution, runtime_execution_id, lease_token, result
+        )
 
+    def _finish_started_execution(
+        self,
+        task: Task,
+        execution: Execution,
+        runtime_execution_id: str,
+        lease_token,
+        result: DispatchResult,
+    ) -> Execution:
+        """runtime 已确认启动后的统一收尾：落 runtime id / 写映射 / 推进 Task。"""
         try:
             running = self._persist_runtime_submission(
                 execution, runtime_execution_id, lease_token
@@ -1314,18 +1328,102 @@ class Dispatcher:
         result.started.append(task.id)
         return running
 
+    def _start_execution(
+        self,
+        task: Task,
+        execution: Execution,
+        lease_token,
+        result: DispatchResult,
+    ) -> Execution | None:
+        if self.config.dry_run:
+            return execution
+        request = self._build_start_request(task, execution)
+        try:
+            response = self.adapter.start_execution(request)
+        except Exception as exc:  # noqa: BLE001 - 提交失败先对账，再按失败重试路径处理
+            message = str(exc) or exc.__class__.__name__
+            # 「OpenMA 已接受但响应丢失」：异常不代表 runtime 一定没创建执行。
+            # 先按幂等键/execution_id 对账；找到就接管，查询失败就保持可对账状态，
+            # 不盲目把 Execution 落 failed（否则下一轮会新建第二个 Execution）。
+            found = self._lookup_runtime_execution(task, execution, lease_token, result)
+            if found is _RUNTIME_UNAVAILABLE:
+                logger.warning(
+                    "start_execution 异常且 runtime 对账不可用，保留可对账状态: "
+                    "execution_id=%s error=%s",
+                    execution.id,
+                    message,
+                )
+                self._maybe_timeout(task, execution, result)
+                return self.executions.get_execution(execution.id)
+            if found is not None:
+                return found
+            failed = self._fail_execution(
+                execution, "START_FAILED", message, lease_token=lease_token
+            )
+            self._apply_task_failure(
+                task,
+                error_code="START_FAILED",
+                error_message=message,
+                execution=failed,
+                lease_token=lease_token,
+                result=result,
+                orphan=False,
+            )
+            return failed
+
+        runtime_execution_id = (
+            response.get("runtime_execution_id") if isinstance(response, Mapping) else None
+        )
+        if not isinstance(runtime_execution_id, str) or not runtime_execution_id:
+            message = f"adapter.start_execution 返回无效结果: {response!r}"
+            failed = self._fail_execution(
+                execution, "START_RESPONSE_INVALID", message, lease_token=lease_token
+            )
+            self._apply_task_failure(
+                task,
+                error_code="START_RESPONSE_INVALID",
+                error_message=message,
+                execution=failed,
+                lease_token=lease_token,
+                result=result,
+                orphan=False,
+            )
+            return failed
+
+        return self._finish_started_execution(
+            task, execution, runtime_execution_id, lease_token, result
+        )
+
     # ------------------------------------------------------------------ 内部：超时步骤
     def _maybe_timeout(
         self, task: Task, execution: Execution, result: DispatchResult
     ) -> bool:
         if execution.status in EXECUTION_FINAL_STATUSES:
             return False
-        if execution.started_at is None:
-            return False
         timeout_s = self._timeout_seconds_for(task)
         if timeout_s is None:
             return False
-        deadline = execution.started_at + timedelta(seconds=timeout_s)
+        started_at = execution.started_at
+        if started_at is None:
+            # M-6：尚未进入 running 的 Execution（如 created 等待提交对账）没有
+            # started_at，用 execution.created_at / task.started_at / task.created_at
+            # 中最早非空时间作为任务级 deadline 起点，避免 runtime 不可达时永久卡住
+            # 并持续占用并发槽。
+            candidates = [
+                value
+                for value in (
+                    execution.created_at,
+                    task.started_at,
+                    task.created_at,
+                )
+                if value is not None
+            ]
+            if not candidates:
+                return False
+            started_at = min(candidates)
+        if started_at is None:
+            return False
+        deadline = started_at + timedelta(seconds=timeout_s)
         if utcnow() < deadline:
             return False
         before_task = tasks_repo.get(self.conn, task.id)
