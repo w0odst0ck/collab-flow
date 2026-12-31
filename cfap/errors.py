@@ -74,6 +74,36 @@ class LeaseHeld(ConflictError):
     """该 Task 已存在有效租约（CFAP-02 §3.9 同一个 Task 同一时刻只能有一个有效租约）。"""
 
 
+class BudgetExceeded(CfapError):
+    """预算门禁拒绝（CFAP-03 §8，P4 治理错误码 14001）。
+
+    `details` 形如：
+    ``{"dimension": "task"|"global"|"model", "limit": str|None, "spent": str,
+    "reserved": str, "requested": str, "remaining": str|None, "message": str}``
+    """
+
+    code = 14001
+
+    def __init__(self, message: str = "", *, details: Any = None):
+        super().__init__(message, details=details)
+
+
+class ApprovalUnavailable(CfapError):
+    """审批类型不可用：当前 Runtime 不支持执行中暂停/受控审批边界（P4 错误码 14002）。
+
+    对应 `tool_permission` / `execution_checkpoint`：按 CFAP-03 §10.3 明确标记为
+    unavailable，而不是假装可以暂停执行。
+    """
+
+    code = 14002
+
+
+class ApprovalExpired(ConflictError):
+    """审批已超过超时阈值，不能再通过/拒绝（需先由超时策略取消）。"""
+
+    code = 10003
+
+
 class RuntimeUnavailable(CfapError):
     """Runtime（OpenMA）不可达 / 连接失败 / 超时（CFAP-03 §5，错误码 13001）。"""
 

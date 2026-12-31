@@ -38,6 +38,8 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from . import db
+from .approval_manager import ApprovalManager
+from .cost_manager import CostManager
 from .errors import (
     ExecutionClosed,
     InvalidTransition,
@@ -802,6 +804,17 @@ class EventWorker:
                 "output_tokens": output_tokens,
             }
         )
+        # 成本治理：用量落库后立即计算成本并写 Cost Ledger（幂等；缺定价则记为待核算）。
+        finalized = CostManager(self.conn).process_usage(usage)
+        actions.append(
+            {
+                "action": "cost_recorded",
+                "usage_id": str(usage.id),
+                "amount": finalized["cost"].get("amount"),
+                "known": finalized["cost"].get("known"),
+                "ledger_entry_id": finalized["ledger_entry_id"],
+            }
+        )
         return "usage_recorded"
 
     # ------------------------------------------------------------------ 内部：终态判定
@@ -1123,12 +1136,40 @@ class EventWorker:
             self._sync_task_for_execution(current, actions)
         return current
 
+    def _request_final_acceptance_approval(self, task, execution, actions: list[dict]) -> None:
+        """最终验收：任务进入 awaiting_approval 时幂等创建 final_acceptance 审批记录。"""
+        try:
+            approval = ApprovalManager(self.conn).create_approval(
+                task.id,
+                "final_acceptance",
+                execution_id=execution.id,
+                requested_by=self.actor,
+            )
+            actions.append(
+                {
+                    "action": "approval_requested",
+                    "approval_id": str(approval.id),
+                    "approval_type": approval.approval_type,
+                }
+            )
+        except Exception:
+            logger.warning(
+                "创建最终验收审批记录失败（不影响任务状态同步）: task_id=%s",
+                task.id,
+                exc_info=True,
+            )
+            actions.append({"action": "approval_request_failed"})
+
     def _sync_task_for_execution(self, execution, actions: list[dict]) -> None:
         task = tasks_repo.get(self.conn, execution.task_id)
         if task is None:
             return
         try:
             if execution.status == "completed":
+                if task.status == "awaiting_approval" and _requires_post_execution_approval(
+                    task
+                ):
+                    self._request_final_acceptance_approval(task, execution, actions)
                 if task.status == "dispatching":
                     task = self.tasks.transition_task(
                         task.id,
@@ -1168,6 +1209,7 @@ class EventWorker:
                         actions.append(
                             {"action": "task_status_changed", "to_status": task.status}
                         )
+                        self._request_final_acceptance_approval(task, execution, actions)
             elif execution.status == "failed":
                 if task.status in ("dispatching", "running"):
                     target = (

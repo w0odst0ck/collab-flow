@@ -38,6 +38,8 @@ from uuid import UUID
 from psycopg.pq import TransactionStatus
 
 from . import db
+from .approval_manager import ApprovalManager
+from .budget_guard import BudgetGuard
 from .db import utcnow
 from .errors import (
     IdempotencyConflict,
@@ -258,6 +260,8 @@ class Dispatcher:
         adapter: RuntimeAdapter,
         owner_id: str,
         config: DispatcherConfig | None = None,
+        budget_guard: BudgetGuard | None = None,
+        approval_manager: ApprovalManager | None = None,
     ):
         if not isinstance(owner_id, str) or not owner_id:
             raise ValidationError("owner_id 必须是非空字符串")
@@ -270,6 +274,15 @@ class Dispatcher:
         self.leases = LeaseManager(conn, default_ttl_ms=self.config.lease_ttl_ms)
         self.tasks = TaskManager(conn)
         self.executions = ExecutionManager(conn)
+        # 预算门禁（CFAP-03 §8.3：执行前先检查预算）与验收审批（CFAP-03 §10）
+        self.budget_guard = (
+            budget_guard
+            if budget_guard is not None
+            else BudgetGuard(conn, agent_lookup=self._memo_agent)
+        )
+        self.approvals = (
+            approval_manager if approval_manager is not None else ApprovalManager(conn)
+        )
         self.model_router = ModelRouter(
             conn, adapter=adapter, agent_lookup=self._memo_agent
         )
@@ -706,6 +719,11 @@ class Dispatcher:
             "completed",
             "awaiting_approval",
         }:
+            if fresh.status == "awaiting_approval" and _needs_post_execution_approval(
+                fresh
+            ):
+                # 恢复路径：任务已在 awaiting_approval，幂等补齐验收审批记录
+                self._request_final_acceptance_approval(fresh, execution)
             return fresh
         if fresh.status == "dispatching":
             stepped = self._safe_transition_task(
@@ -742,12 +760,31 @@ class Dispatcher:
             )
             if awaiting is not None:
                 completed = awaiting
+                self._request_final_acceptance_approval(completed, execution)
         if result is not None:
             result.completed.append(completed.id)
             if orphan and completed.id not in result.reconciled:
                 result.reconciled.append(completed.id)
         self._release_active_lease(completed.id)
         return completed
+
+    def _request_final_acceptance_approval(
+        self, task: Task, execution: Execution | None = None
+    ) -> None:
+        """最终验收：进入 awaiting_approval 时幂等创建 final_acceptance 审批记录。"""
+        try:
+            self.approvals.create_approval(
+                task.id,
+                "final_acceptance",
+                execution_id=execution.id if execution is not None else None,
+                requested_by=self.owner_id,
+            )
+        except Exception:
+            logger.warning(
+                "创建最终验收审批记录失败（不影响任务完成流程）: task_id=%s",
+                task.id,
+                exc_info=True,
+            )
 
     def _apply_task_failure(
         self,
@@ -862,6 +899,9 @@ class Dispatcher:
                 )
             return updated
 
+        # Session 状态对账：execution 已绑定 runtime_execution_id 时，幂等补齐
+        # agent_sessions 映射（进程崩溃/映射写入失败后的自愈，CFAP-02 §3.4）
+        self._record_agent_session(task, execution, execution.runtime_execution_id)
         runtime = self._query_runtime(execution)
         if runtime is _RUNTIME_UNAVAILABLE:
             self._maybe_timeout(task, execution, result)
@@ -1053,8 +1093,74 @@ class Dispatcher:
                 },
             )
 
+    # ------------------------------------------------------------------ 内部：预算门禁
+    @contextlib.contextmanager
+    def _budget_cycle(self):
+        """一轮调度内复用预算聚合快照（M-12/M-21），避免 per-task 重复全表聚合。"""
+        cycle = getattr(self.budget_guard, "cycle", None)
+        if callable(cycle):
+            with cycle():
+                yield
+        else:
+            yield
+
+    def _check_budget(self, task: Task) -> dict:
+        """认领前预算检查（任务 + 全局 + 模型）；异常时 fail-closed 阻断认领。"""
+        try:
+            return self.budget_guard.check_all(task)
+        except Exception:
+            logger.exception("预算门禁检查异常，跳过认领: task_id=%s", task.id)
+            return {
+                "allowed": False,
+                "denied_dimensions": ["error"],
+                "checks": {},
+                "task_id": str(task.id),
+            }
+
+    def _record_budget_blocked(self, task: Task, check: Mapping[str, Any]) -> None:
+        reason = ",".join(check.get("denied_dimensions") or []) or "budget_exceeded"
+        denied_checks = {}
+        for name, result in (check.get("checks") or {}).items():
+            if isinstance(result, Mapping) and not result.get("allowed"):
+                denied_checks[name] = {
+                    key: result.get(key)
+                    for key in ("limit", "spent", "reserved", "remaining", "message")
+                }
+        logger.warning(
+            "预算门禁阻断认领: task_id=%s reason=%s", task.id, reason
+        )
+        try:
+            # M-13：按 event_type 精确判重，避免中间插入其它事件后重复写 block 行。
+            last = events_repo.get_last_task_event(
+                self.conn, task.id, event_type="budget_blocked"
+            )
+            if last is not None:
+                return
+            events_repo.append_task_event(
+                self.conn,
+                task.id,
+                "budget_blocked",
+                from_status=None,
+                to_status=None,
+                event_data={
+                    "reason": reason,
+                    "denied_dimensions": list(check.get("denied_dimensions") or []),
+                    "denied_checks": denied_checks,
+                    "task_status": task.status,
+                },
+                actor=self.owner_id,
+            )
+        except Exception:
+            logger.warning(
+                "写入 budget_blocked 事件失败: task_id=%s", task.id, exc_info=True
+            )
+
     # ------------------------------------------------------------------ 内部：认领步骤
     def _claim_queued(self, result: DispatchResult) -> None:
+        with self._budget_cycle():
+            self._claim_queued_impl(result)
+
+    def _claim_queued_impl(self, result: DispatchResult) -> None:
         active_tasks = tasks_repo.list_by_statuses(self.conn, _CONCURRENCY_TASK_STATUSES)
         total = len(active_tasks)
         per_agent: Counter = Counter(t.agent_id for t in active_tasks if t.agent_id is not None)
@@ -1075,6 +1181,12 @@ class Dispatcher:
             if per_agent[agent_id] >= self.config.max_concurrency_per_agent:
                 continue
             if model_id is not None and per_model[model_id] >= self.config.max_concurrency_per_model:
+                continue
+            budget_check = self._check_budget(task)
+            if not budget_check.get("allowed"):
+                # 超预算阻断：不认领、不流转状态（queued 状态机不允许直接 -> failed），
+                # 记录一次性 budget_blocked 事件供人工/审计处理。
+                self._record_budget_blocked(task, budget_check)
                 continue
 
             lease = self.claim_task(task.id)
