@@ -49,9 +49,11 @@ from .errors import (
 )
 from .execution_manager import ExecutionManager
 from .lease_manager import LeaseManager
+from .model_router import ModelRouter
 from .models import Execution, Task, TaskLease
 from .openma_adapter import OpenMAAdapter
 from .repo import agent_sessions as agent_sessions_repo
+from .repo import as_uuid
 from .repo import events as events_repo
 from .repo import executions as executions_repo
 from .repo import leases as leases_repo
@@ -268,6 +270,9 @@ class Dispatcher:
         self.leases = LeaseManager(conn, default_ttl_ms=self.config.lease_ttl_ms)
         self.tasks = TaskManager(conn)
         self.executions = ExecutionManager(conn)
+        self.model_router = ModelRouter(
+            conn, adapter=adapter, agent_lookup=self._memo_agent
+        )
         self._stop_event = threading.Event()
         self._running = False
         self._standalone_depth = 0
@@ -502,16 +507,31 @@ class Dispatcher:
 
         return self._memo_get("task_timeout", task.id, resolve)
 
+    def _memo_agent(self, agent_id):
+        """轮内缓存的 Agent 查询（供并发统计与 ModelRouter 共用，避免重复查库）。"""
+        return self._memo_get(
+            "agent", agent_id, lambda: tasks_repo.get_agent(self.conn, agent_id)
+        )
+
     def _effective_model_id(self, task: Task):
-        if task.model_id is not None:
+        # 与 ModelRouter.select_model 同序：execution_config["model_id"] 先于 task.model_id
+        exec_cfg = task.execution_config or {}
+        exec_model_raw = (
+            exec_cfg.get("model_id") if isinstance(exec_cfg, Mapping) else None
+        )
+        if isinstance(exec_model_raw, str) and not exec_model_raw.strip():
+            exec_model_raw = None
+        if exec_model_raw is not None:
+            try:
+                return as_uuid(exec_model_raw, "model_id")
+            except ValidationError:
+                # 非法值不早退：继续走 agent 默认模型，避免 per-model 计数缺失
+                pass
+        elif task.model_id is not None:
             return task.model_id
         if task.agent_id is not None:
-
-            def resolve_agent_model():
-                agent = tasks_repo.get_agent(self.conn, task.agent_id)
-                return agent.default_model_id if agent is not None else None
-
-            return self._memo_get("agent_model", task.agent_id, resolve_agent_model)
+            agent = self._memo_agent(task.agent_id)
+            return agent.default_model_id if agent is not None else None
         return None
 
     def _release_active_lease(self, task_id) -> TaskLease | None:
@@ -1104,9 +1124,40 @@ class Dispatcher:
                 continue
 
             retry_of = max(executions, key=lambda e: e.execution_no).id if executions else None
+            routing_result = None
+            routed_model_id = None
+            override_model_id = None
             try:
+                if dispatched.model_id is None:
+                    # 任务未指定模型：由 ModelRouter 按 CFAP-03 §7 路由规则选模型；
+                    # 失败（无可用模型等）抛 ValidationError/NotFoundError 走既有失败路径。
+                    routing_result = self.model_router.select_model(dispatched)
+                    routed_model_id = as_uuid(routing_result["model_id"], "model_id")
+                    # M-19：实际执行在 routed_model_id 上，同步修正 per-model 并发计数
+                    if routed_model_id != model_id:
+                        if model_id is not None:
+                            per_model[model_id] -= 1
+                            if per_model[model_id] <= 0:
+                                per_model.pop(model_id, None)
+                        per_model[routed_model_id] += 1
+                        model_id = routed_model_id
+                    agent_default = None
+                    if dispatched.agent_id is not None:
+                        agent = self._memo_agent(dispatched.agent_id)
+                        agent_default = agent.default_model_id if agent else None
+                    would_resolve = (
+                        dispatched.model_id
+                        if dispatched.model_id is not None
+                        else agent_default
+                    )
+                    if routed_model_id != would_resolve:
+                        override_model_id = routed_model_id
                 execution = self.executions.create_execution(
-                    dispatched.id, retry_of=retry_of, actor=self.owner_id
+                    dispatched.id,
+                    retry_of=retry_of,
+                    actor=self.owner_id,
+                    model_id=override_model_id,
+                    model_routing=routing_result,
                 )
             except (
                 ValidationError,
@@ -1124,6 +1175,15 @@ class Dispatcher:
                     orphan=False,
                 )
                 continue
+            if routed_model_id is not None and dispatched.model_id != routed_model_id:
+                # 把路由结果固化到 Task，后续重试/对账不再重复路由（model_switched 已留痕）
+                updated = tasks_repo.update_fields(
+                    self.conn,
+                    dispatched.id,
+                    {"model_id": routed_model_id, "updated_at": utcnow()},
+                )
+                if updated is not None:
+                    dispatched = updated
             if execution.status == "created":
                 self._start_execution(dispatched, execution, token, result)
             else:

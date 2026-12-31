@@ -30,3 +30,16 @@ def jsonb(value):
     if value is None:
         return None
     return Jsonb(value)
+
+
+def advisory_xact_lock(conn, namespace: str, key: str) -> None:
+    """事务级 advisory lock，用于在无唯一索引的表上序列化同名读写。
+
+    使用两参数形式 `pg_advisory_xact_lock(hashtext(namespace), hashtext(key))`：
+    - 事务结束（COMMIT/ROLLBACK）自动释放，不依赖显式解锁；
+    - namespace 区分表（models / executors），避免跨表哈希碰撞互相阻塞。
+    """
+    conn.execute(
+        "SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))",
+        (namespace, key),
+    )

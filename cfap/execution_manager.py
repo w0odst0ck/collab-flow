@@ -136,6 +136,8 @@ class ExecutionManager:
         input_snapshot: Mapping[str, Any] | None = None,
         runtime_type: str | None = None,
         actor: str | None = None,
+        model_id=None,
+        model_routing: Mapping[str, Any] | None = None,
     ) -> Execution:
         """创建一次新的 Execution（status=created）。
 
@@ -143,6 +145,8 @@ class ExecutionManager:
         - 幂等：显式 idempotency_key 已存在时返回原 Execution；默认键为
           `task_id:execution_no`（CFAP-02 §6.2）。
         - 重试：传 retry_of 指向原 Execution，会累加 Task.retry_count 并校验 max_retries。
+        - `model_id`：Dispatcher 经 ModelRouter 路由后的模型覆盖值（可选）；
+          `model_routing`：路由结果快照（可选，写入 input_snapshot["model_router"]）。
         """
         actor = self._validate_actor(actor)
         if idempotency_key is not None:
@@ -152,6 +156,9 @@ class ExecutionManager:
                 raise ValidationError("idempotency_key 长度不能超过 128")
         if input_snapshot is not None and not isinstance(input_snapshot, Mapping):
             raise ValidationError("input_snapshot 必须是 JSON 对象（mapping）")
+        if model_routing is not None and not isinstance(model_routing, Mapping):
+            raise ValidationError("model_routing 必须是 JSON 对象（mapping）")
+        routed_model_id = as_uuid(model_id, "model_id") if model_id is not None else None
 
         with transaction(self.conn):
             task = tasks_repo.get_for_update(self.conn, task_id)
@@ -188,10 +195,14 @@ class ExecutionManager:
                 snapshot = jsonable(dict(input_snapshot))
             else:
                 snapshot = self._snapshot_from_task(task)
+                if routed_model_id is not None and task.model_id is None:
+                    snapshot["model_id"] = str(routed_model_id)
+                if model_routing is not None:
+                    snapshot["model_router"] = jsonable(dict(model_routing))
 
             executor = tasks_repo.get_executor(self.conn, task.executor_id)
             resolved_runtime_type = runtime_type or (executor.runtime_type if executor else None)
-            model_id = task.model_id
+            model_id = routed_model_id if routed_model_id is not None else task.model_id
             if model_id is None:
                 agent = tasks_repo.get_agent(self.conn, task.agent_id)
                 model_id = agent.default_model_id if agent else None
@@ -363,9 +374,10 @@ class ExecutionManager:
         runtime_event_id = self._validate_runtime_event_id(runtime_event_id)
         error_code = self._validate_error_code(error_code)
         error_message = self._validate_error_message(error_message)
-        if runtime_execution_id is not None:
-            if not isinstance(runtime_execution_id, str) or len(runtime_execution_id) > 255:
-                raise ValidationError("runtime_execution_id 必须是不超过 255 的字符串")
+        if runtime_execution_id is not None and (
+            not isinstance(runtime_execution_id, str) or len(runtime_execution_id) > 255
+        ):
+            raise ValidationError("runtime_execution_id 必须是不超过 255 的字符串")
         actor = self._validate_actor(actor)
 
         with transaction(self.conn):
