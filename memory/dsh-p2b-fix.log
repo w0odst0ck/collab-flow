@@ -1,0 +1,55 @@
+12 条 high/medium 问题已全部修复，并且为每条都补充了回归测试。
+
+## 1. 逐条对账表
+
+| 编号 | 状态 | 修法 |
+|---|---|---|
+| **H-16** | 已修 | `openma_adapter.find_execution` 改为调用 `_session_has_user_message()` 按 `order=desc` + `types[]=user.message` 沿 `next_page` 翻页，一直扫到最旧页再确认；如果翻完仍无 `user.message`，但 session 状态是 `running/rescheduling`，对于这类 session 就视为 turn 已提交；如果翻到 `MAX_EVENT_PAGES` 仍未确认，则抛 `RuntimeUnavailable`（不可确认不等于不存在）。 |
+| **M-11** | 已修 | `_find_session_by_execution` 沿 `next_page` 分页扫完所有 session 列表；只有翻到底才返回 `None`；命中 `MAX_SESSION_PAGES` 时抛 `RuntimeUnavailable`；非法响应抛 `RuntimeRequestFailed`。 |
+| **M-5** | 已修 | `dispatcher._lookup_runtime_execution`：只有 `None` 或**空 mapping** 才返回 `None`；非空但缺 `runtime_execution_id/runtime_session_id` 返回 `_RUNTIME_UNAVAILABLE`；非 mapping 也返回 `_RUNTIME_UNAVAILABLE`。 |
+| **M-6** | 已修 | `_maybe_timeout` 在没有 `started_at` 时取 `min(execution.created_at, task.started_at, task.created_at)` 作为任务级 deadline 起点（+ `timeout_seconds`）；`_start_execution` 的 runtime 不可达分支也会触发超时判定。超时走既有 `TIMEOUT` 失败/重试路径并释放并发槽。 |
+| **M-7** | 已修 | `_derive_runtime_event_id` 去掉数组下标兜底，统一回退为规范化 payload 的 sha256（`gen:<type>:sha:<digest>`）；`position` 参数保留仅为兼容签名，不再参与身份。 |
+| **M-8** | 已修 | `repo/events.py` 新增 `list_recent_execution_events`（`ORDER BY received_at DESC, id DESC LIMIT n` 后反转）；`_turn_interrupt_and_message` / `_is_stale_terminal_event` 改用最新端 `_HISTORY_SCAN_LIMIT=1000` 条。 |
+| **M-9** | 已修 | `repo/cost.py` 新增 `get_model_usage_by_provider_request_id(conn, execution_id, provider_request_id)`；`_record_usage` 改用定向查询，不再拉 10000 行全表线性扫。 |
+| **M-10** | 已修 | `process_pending` 先在短事务里取待处理事件列表，随后逐条 `process_event(event.id)`（各自事务/savepoint），不再整批持有行锁。 |
+| **M-12** | 已修 | `reconcile_events` 按 cursor 循环翻页（直到游标耗尽）；`OpenMAAdapter` 新增 `list_events_page()` 透出 `next_cursor`（`list_events` 保持旧返回）；`RuntimeAdapter` 基类提供默认 `list_events_page`。命中 `_MAX_EVENT_PAGES` 时 summary 标 `status="partial"`、`truncated=True`、`partial=True`。 |
+| **M-13** | 已修 | `process_event` 用 `event_missing` 标志区分「事件行不存在」与 `_apply_event` 内部的 `NotFoundError`；只有前者 re-raise，内部 `NotFoundError` 返回 `status="failed"` 失败 dict 且事件保持可重试。 |
+| **M-14** | 已修 | 采用可行机制 **① + ③**（详见下方取舍）：确定性失败（`ValidationError` 等）标记 `processed=TRUE` 死信让队头通过；瞬时失败保持 `processed=FALSE`，把 `processed_at` 设为未来重试时间做退避；`list_unprocessed_execution_events` 增加 `processed_at IS NULL OR processed_at <= now` 过滤。 |
+| **M-15** | 已修 | `_apply_terminal` 显式处理 `cancelling`：收到任何终态事件（包括 `completed`/`failed`/`cancelled`）时调用 `cancel_execution(confirmed=True)` 收口到 `cancelled`，并同步 Task；actions 同时记录 `cancel_confirmed`（含 requested_status）与 `execution_status_changed`。 |
+
+改动文件：`cfap/event_worker.py`、`cfap/dispatcher.py`、`cfap/openma_adapter.py`、`cfap/runtime_adapter.py`、`cfap/repo/events.py`、`cfap/repo/cost.py`，以及 `tests/test_cfap_event_worker.py`、`tests/test_cfap_openma_adapter.py`、`tests/test_cfap_faults.py`。
+
+## 2. 测试结果
+
+```text
+~/venvs/cfap/bin/python -m unittest discover tests -p "test_cfap_*.py" -q
+Ran 386 tests in 10.383s
+OK
+```
+
+- 基线 363 条 → 现在 **386 条全部通过，无新增失败**。
+- 新增 23 条回归测试（OpenMA 分页 7 条 + EventWorker 13 条 + Dispatcher M-5/M-6 3 条）。
+- 运行日志中的两条 warning 是预期行为：
+  - 死信警告（M-14 `ValidationError` poison 事件）；
+  - 原有的 `start_execution ... runtime 对账不可用` 警告。
+
+## 3. 取舍与说明
+
+### M-14 选用的机制（重点）
+受 `cfap_execution_events_guard` 限制，**只能更新 `processed` / `processed_at`，且 `processed` 只能 FALSE → TRUE、`processed_at` 不能被清空，payload 不能改**。因此采用：
+
+1. **确定性失败 → 死信（选项 ①）**
+   - 判定：`isinstance(exc, (ValidationError,))`（如 `input_tokens="abc"` 每次都会确定性抛错）。
+   - 操作：用 `mark_execution_event_processed` 设 `processed=TRUE, processed_at=now`，队头不再卡住。
+   - **失败信息记录位置**：返回 dict 中保留 `status="failed"`、`error`、`error_type`，并新增 `dead_lettered=True`、`processed=True`；同时写 `logger.warning`。原始事件 payload 保持不可变（不违反触发器）。
+2. **瞬时失败 → 退避（选项 ③）**
+   - 保持 `processed=FALSE` 可重试；用 `set_execution_event_retry_at` 把 `processed_at` 设为 `now + FAILURE_RETRY_BACKOFF_S`（默认 30s）。
+   - `list_unprocessed_execution_events` 查询条件改为 `processed = FALSE AND (processed_at IS NULL OR processed_at <= now)`，未到期事件不被重复选中，也不会在 limit 下让新事件一直得不到处理。
+   - 显式 `retry_failed_event(event_id)` 直接调用 `process_event`，不受退避时间限制。
+   - 成功处理时 `mark_execution_event_processed` 会把 `processed_at` 覆盖为实际处理时间（触发器允许，因为不是清空）。
+
+### 其他需要说明的取舍
+- **H-16**：同时做了「分页扫到旧页」和「running/rescheduling 视为已提交」；`idle` 且无 `user.message` 仍返回 `None`，保持既有测试契约。真无法确认（页上限）改为 raise，由 Dispatcher 的 `_lookup_runtime_execution` 转成 `_RUNTIME_UNAVAILABLE`，保持可对账状态。
+- **M-11**：分页上限用模块常量 `MAX_SESSION_PAGES` / `MAX_EVENT_PAGES`（默认 50 页），测试通过 patch 常量验证上限路径。
+- **M-12**：保留 `list_events` 的旧返回类型（list），新增可选 `list_events_page`；对只有 `list_events` 的旧 Adapter 自动退化为单页，向后兼容。summary 增加 `pages` / `truncated` / `partial` 字段；命中页上限时 `status="partial"`。
+- **M-6**：deadline 起点取 `execution.created_at`、`task.started_at`、`task.created_at` 中最早的非空时间，兼容任务级/执行级两种超时边界；没有配置任何 timeout 时仍保持原有「不超时」行为。

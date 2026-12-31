@@ -1,0 +1,120 @@
+# CFAP P2-B 交付报告
+
+## 1. 新增 / 改动文件清单
+
+| 文件 | 类型 | 行数 | 说明 |
+|---|---|---:|---|
+| `cfap/event_worker.py` | **新增** | 1074 | `EventWorker`（CFAP-03 §6.2 全部接口、事件映射、usage 写入数据库、终态驱动、乱序/迟到保护、处理失败重试、`reconcile_events`、`sync_execution`/`poll` 别名） |
+| `tests/test_cfap_event_worker.py` | **新增** | 809 | 25 条 EventWorker 测试 |
+| `tests/test_cfap_faults.py` | **新增** | 897 | 18 条 §5.5 故障/幂等测试（含 4 条对账查找测试） |
+| `cfap/repo/events.py` | 改动 | 175 | 新增 `get_execution_event(..., for_update=)`；`list_unprocessed_execution_events` 增加可选 `execution_id` 过滤 |
+| `cfap/dispatcher.py` | 改动 | 1605 | 「已接受但响应丢失」对账：`_start_execution` 异常分支先 `_lookup_runtime_execution`，`_reconcile_single_execution` 的 created 分支先对账再决定是否重新提交；抽取 `_finish_started_execution` |
+| `cfap/runtime_adapter.py` | 改动 | 374 | `RuntimeAdapter.find_execution(request)` 可选能力（默认 `None`）；`StubRuntimeAdapter` 按 `idempotency_key`/`execution_id` 实现 |
+| `cfap/openma_adapter.py` | 改动 | 938 | `OpenMAAdapter.find_execution`：按 `metadata.cfap_execution_id` 找 session，并确认事件流已存在 `user.message` 才认领 |
+
+未改 `scripts/`、`001_init.sql`（schema 未动）、既有非 cfap 测试；未引入依赖；未 commit/push；未启 cron/常驻进程。
+
+> 说明：为了通过 §5.5 场景 4/5 的特别验收，必须调整 Dispatcher 的提交异常处理逻辑（原逻辑一遇 `start_execution` 异常就把 Execution 写入 `failed` 并新开 Execution，会制造第二个 runtime execution）。改动只影响异常分支与 created 对账分支，原有 320 条测试全部保持通过。
+
+---
+
+## 2. 测试结果
+
+命令：
+
+```bash
+~/venvs/cfap/bin/python -m unittest discover tests -p "test_cfap_*.py" -q
+```
+
+结果：
+
+- **Ran 363 tests — OK（全部通过）**
+- 基线 320 条全部通过，**无新增失败**
+- 新增 **43 条**：
+  - `test_cfap_event_worker.py`：25 条
+  - `test_cfap_faults.py`：18 条
+- 全部测试不联网，使用内存 fake adapter / fake transport。
+
+---
+
+## 3. CFAP-05 §5.4（11 项）逐项对照
+
+| # | 清单项 | 状态 | 实现/测试说明 |
+|---|---|---|---|
+| 1 | 接收执行开始事件 | ✅ 做了 | `session.status_running` 写入并映射为 `session_running`，只记录不直接改状态（Dispatcher 已有 running 路径）；测试 `test_record_only_events_map_to_cfap_event_types_without_status_change` |
+| 2 | 接收工具调用事件 | ✅ 做了 | `agent.tool_use` → `execution_events.event_type = tool_called`；同上测试 |
+| 3 | 接收工具完成事件 | ✅ 做了 | `user.tool_result` / `agent.tool_result` → `tool_completed`；同上测试 |
+| 4 | 接收执行成功事件 | ✅ 做了 | `session.status_idle` + `stop_reason.type=="end_turn"` → Execution `completed`，output 取该 turn 最后一条 `agent.message` 文本；测试 `test_idle_end_turn_completes_execution_with_last_agent_message_text` |
+| 5 | 接收执行失败事件 | ✅ 做了 | `session.error` + `retry_status.type=="exhausted"` → `failed`（`OPENMA_SESSION_ERROR`）；`status_idle` 的 `budget_reached`/其它 `stop_reason` → `failed`；测试 `test_session_error_exhausted_fails_retrying_only_records` / `test_idle_budget_reached_...` / `test_idle_other_stop_reason_...` |
+| 6 | 接收执行取消事件 | ✅ 做了 | `user.interrupt` 晚于本 turn `agent.message`（或无 message）配合 `status_idle` → `cancelled`；测试 `test_idle_end_turn_after_user_interrupt_is_cancelled` / `test_interrupt_before_new_agent_message_still_completes` |
+| 7 | 事件持久化 | ✅ 做了 | `receive_event` / `persist_event` / `reconcile_events` 均写入 `execution_events`，保留 OpenMA 原始 payload；测试 `test_receive_event_persists_raw_payload_and_dedupes_by_runtime_event_id` |
+| 8 | 重复事件去重 | ✅ 做了 | `(execution_id, runtime_event_id)` 唯一约束，`append_execution_event` 冲突返回 `None`；重复 receive 返回 `None`；测试同上 + `test_runtime_event_id_fallback_is_stable` |
+| 9 | 乱序事件处理 | ✅ 做了 | 以 `processed_at` → `sequence_no` → `received_at` 为顺序依据；已终态 Execution 不被迟到事件覆盖；测试 `test_late_older_events_do_not_override_completed_status`、`test_reconcile_events_persists_dedupes_and_drives_terminal_state`（倒序事件流） |
+| 10 | 事件失败重试 | ✅ 做了 | `process_event` 捕获异常，事务/savepoint 回滚，事件保留且 `processed=FALSE`；`retry_failed_event` 重跑；测试 `test_process_event_failure_keeps_event_and_usage_rolls_back_then_retry` / `test_process_event_rolls_back_usage_when_mark_processed_fails` / 场景 6 测试 |
+| 11 | 事件与 Execution 关联 | ✅ 做了 | 事件行带 `execution_id` 外键；`reconcile_events` 用 `execution.runtime_execution_id`，缺失时回退 `agent_sessions` 映射；测试 `test_reconcile_events_uses_agent_sessions_mapping_when_runtime_id_missing` |
+
+未做：CLI 入口（任务书 §2.3 可选，**未做**）；未启 cron/常驻进程（按要求）。
+
+---
+
+## 4. CFAP-05 §5.5（8 个场景）逐项对照
+
+| # | 场景 | 测试 | 核心断言 | 结果 |
+|---|---|---|---|---|
+| 1 | 同一任务重复提交 | `Scenario1DuplicateSubmitTests`（2 条） | 同一 task 二次 submit 抛 `InvalidTransition`、任务数=1；两个 Dispatcher 先后 `dispatch_once`：仅 A `claimed/started`，B 无认领；Execution 数=1、`start_calls=1`、runtime 执行数=1 | ✅ 通过 |
+| 2 | Adapter 请求超时 | `Scenario2AdapterTimeoutTests`（2 条） | `start_execution` 抛 `TimeoutError` → Execution `failed` / `START_FAILED`、Task `retry_waiting`、无 active lease、`runtime_count=0`、无卡死非终态 Execution；重试耗尽后 Task `failed`、`retry_count=1`、两个 Execution 均 failed | ✅ 通过 |
+| 3 | OpenMA 返回错误 | `Scenario3OpenMAErrorTests`（2 条） | HTTP 500 `RuntimeRequestFailed` → `START_FAILED`，`error_message` 含 `500` / `internal error`；返回 `{"error":...}` 无 runtime id → `START_RESPONSE_INVALID`，message 含 `server exploded`；Task `retry_waiting`、无卡死 Execution | ✅ 通过 |
+| 4 | **OpenMA 已接受请求但响应丢失（★）** | `Scenario4AcceptedButResponseLostTests`（2 条）+ `Scenario4AdapterLookupTests`（4 条） | fake `start_execution` 先创建 runtime 执行再抛超时：**`start_calls=1`、`runtime_count=1`、Execution 数=1**；Execution `running` 且带 `runtime_execution_id`，不落 `failed`、Task 不直接 `retry_waiting`；完成后续对账到 `completed`，全程仍 `start_calls=1 / runtime_count=1`。对账不可用变体：首轮保留 `created` + Task `dispatching`（可对账），下一轮按 `idempotency_key` 认出并接管，`start_calls` 仍为 1 | ✅ 通过 |
+| 5 | Dispatcher 在提交后崩溃 | `Scenario5DispatcherCrashAfterSubmitTests`（1 条） | 建 Execution → 直接调 Stub `start_execution` 成功（runtime 已建）→ 不写库、丢弃旧 Dispatcher、租约过期；新 Dispatcher `dispatch_once` 对账认出并接管：`start_calls=1`、`execution_count=1`、Execution 数=1、runtime id 回填、Task `running`；后续 runtime 完成 → Task/Execution `completed`，不重复提交 | ✅ 通过 |
+| 6 | Event Worker 处理事件时崩溃 | `Scenario6EventWorkerCrashTests`（1 条） | 在 `session.status_idle` 已写入状态、标记 `processed` 前注入异常 → 事务回滚：原始事件仍在、`processed=FALSE`、payload 不变、Execution 仍 `running`、Task 仍 `running`、无 `result_recorded`；`retry_failed_event` 后 `processed=TRUE`、Execution `completed`、Task `completed`，仅 1 条 `result_recorded` | ✅ 通过 |
+| 7 | OpenMA 执行过程中重启 | `Scenario7RuntimeRestartDuringExecutionTests`（1 条） | fake `get_execution` 首次抛 `RuntimeUnavailable` → 本轮 `_query_runtime` 返回 `_RUNTIME_UNAVAILABLE`，Execution/Task 状态保持 `running`、不新建执行；恢复后 `complete_execution` → 下一轮对账 `completed`，`start_calls=1`、`execution_count=1` | ✅ 通过 |
+| 8 | Flow 和 OpenMA 状态不一致 | `Scenario8StateMismatchTests`（3 条） | CFAP `running` + runtime `completed` → reconcile 后 Execution/Task `completed` 且输出以 runtime 为准，无重复；CFAP `running` + runtime `failed` → `failed` / `E_MISMATCH`、Task `retry_waiting`，无重复；反向：CFAP 已 `completed` + runtime 仍 `running` → 终态不被覆盖，Task 正常收尾，不崩不重复 | ✅ 通过 |
+
+---
+
+## 5. 关键选择说明
+
+### 5.1 usage 去重键 / 来源选择
+
+- **选 `span.model_request_end` 作为 `model_usages` 唯一来源**：
+  - 其 `model_usage` 字段是单次模型请求的精确用量（`input_tokens` / `output_tokens` / `cached_input_tokens`），语义与 `model_usages` 一行一致；
+  - `session.usage` 是会话累计快照（P0 事件链里一个 turn 内会多次出现），如果也写入数据库，会导致重复计量，因此 `session.usage` **只写入 `execution_events`，不写 `model_usages`**（处理 action 标记 `usage_ignored`）。
+  - `model_usage` 缺失或为空 → 仍落一条 `usage_source="unknown"`、tokens=0 的记录。
+- **去重键**：
+  - 事件层：`(execution_id, runtime_event_id)` 唯一约束（重复事件直接不会进入数据库）；
+  - 用量层：`provider_request_id = payload.model_request_id`（缺失时取事件 `runtime_event_id`），插入前按 `execution_id + provider_request_id` 预检查；加上事件 `processed` 标记在同一事务内最后才写入，因此同一事件重复处理不会插入第二行。
+- `usage_source`：有 `model_usage` 时为 `runtime_reported`，否则 `unknown`。
+
+### 5.2 乱序 / 迟到判定依据
+
+- 事件排序键 `_event_order_key`：
+  1. 优先 OpenMA `payload.processed_at`（兼容 `processedAt` / `timestamp`，ISO 字符串转 UTC datetime）；
+  2. 无 `processed_at` 用本地 `received_at`；
+  3. 同一时间再按 `sequence_no`（或 payload `sequence`）、事件 id 稳定排序。
+- 终态保护：
+  - `ExecutionManager` 本身拒绝覆盖终态（`ExecutionClosed` / 状态机）；
+  - `EventWorker` 在处理终态事件前先检查 Execution 是否已终态（`ignored_terminal_status`）；再检查是否存在**已处理且顺序键更新**的终态事件（`ignored_stale_event`），有则只标记事件已处理、不改状态；
+  - `reconcile_events` 落库前按 `processed_at/sequence` 排序，消费时再按同一排序键处理；
+  - `user.interrupt` 是否晚于本 turn 的 `agent.message` 也按同一顺序键判断（先以最近 `user.message` 切出 turn）。
+
+### 5.3 `runtime_event_id` 生成规则
+
+1. 有 OpenMA `id` → 直接用 `id`（校验为非空字符串且 ≤255）；
+2. 无 `id` 但有 `sequence / sequence_no / seq` → `gen:<type>:seq:<sequence>`；
+3. 无上述但有 `processed_at` → `gen:<type>:at:<processed_at>`；
+4. `reconcile_events` 中数组下标兜底 → `gen:<type>:idx:<position>`；
+5. 最后兜底 → `gen:<type>:sha:<canonical_payload_sha256前32位>`（内容相同则稳定去重）；
+6. 超长统一截断并附 sha256 后缀（保持 ≤255）。
+
+### 5.4 「已接受但响应丢失」怎么保证不重复
+
+1. `RuntimeAdapter` 增加可选 `find_execution(request)`：
+   - `StubRuntimeAdapter`：按 `idempotency_key` 优先、`execution_id` 回退查内存执行表；
+   - `OpenMAAdapter`：按 `metadata.cfap_execution_id` 查 session，并确认事件流里已有 `user.message`（确认 turn 已投递）才返回；查询失败向上抛出，交 Dispatcher 保持可对账状态。
+2. Dispatcher `_start_execution` 捕获 `start_execution` 异常后：
+   - 先调用 `_lookup_runtime_execution` 对账；
+   - **找到** → 直接接管原 Execution（写入 `runtime_execution_id`、写 `agent_sessions`、Task 推进 `running`），不落 failed、不新建 Execution；
+   - **查询不可用/无法确认** → 保留 Execution 为 `created`、Task 为 `dispatching`，下一轮 `dispatch_once` 对账时重试查找（不盲目失败重试）；
+   - **确认不存在** → 才走原有 `START_FAILED` + `retry_waiting` 路径（原有 320 条测试行为不变）。
+3. `_reconcile_single_execution` 的 `created` 分支也先对账再决定是否调用 `start_execution`，覆盖「Dispatcher 提交后崩溃」场景；真正需重新提交时仍复用同一 `execution_id` / `idempotency_key`，`StubRuntimeAdapter` 与 `OpenMAAdapter` 都对同一幂等键幂等复用。
+4. 测试显式断言：场景 4 全程 `start_calls == 1`、`runtime_count == 1`、数据库 Execution 数 == 1；场景 5 同样 `start_calls == 1`、`execution_count == 1`。
