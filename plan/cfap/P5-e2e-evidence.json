@@ -1,0 +1,542 @@
+{
+  "run_tag": "62060cdd",
+  "steps": {
+    "2_agent": {
+      "cfap_agent_id": "2893de9a-5784-42bf-97b5-9dbe0e4560f6",
+      "cfap_agent_name": "cfap-p5-e2e-agent-62060cdd",
+      "runtime_type": "openma",
+      "openma_agent_id": "agent_P2jXKAhrt0MwxwGdg2yb9",
+      "openma_environment_id": "env_Nz5bcrx8sPIcNjJT10Fj0"
+    },
+    "3_model": {
+      "cfap_model_id": "c8b7be89-cf6b-45f4-bded-3b06c55a038d",
+      "cfap_model_name": "cfap-p5-e2e-model-62060cdd",
+      "provider": "openma-ollama",
+      "model_name": "qwen3:4b-16k",
+      "endpoint": "http://127.0.0.1:11434",
+      "input_price": "0.15000000",
+      "output_price": "0.45000000",
+      "currency": "USD",
+      "pricing_unit": "per_1m_tokens"
+    },
+    "4_budget": {
+      "task_budget_limit": "5.0",
+      "global_budget_env": null
+    },
+    "1_create_task": {
+      "task_id": "ec1e48f5-b020-4f6d-be71-6fb2fa6e0164",
+      "task_code": "CFAP-TASK-020329",
+      "status": "draft",
+      "title": "CFAP P5 端到端验收：用 bash 工具执行 echo CFAP_P5_E2E_OK 并原样回复输出",
+      "budget_limit": "5.00000000",
+      "request_id": "cfap-p5-e2e-62060cdd"
+    },
+    "5_submit_task": {
+      "status": "queued",
+      "task_code": "CFAP-TASK-020329"
+    },
+    "6_dispatcher_claim": {
+      "owner_id": "p5-e2e-dispatcher-62060cdd",
+      "dispatch_result": {
+        "claimed": 1,
+        "started": 1,
+        "completed": 0,
+        "failed": 0,
+        "timed_out": 0,
+        "reconciled": 0
+      },
+      "task_status_after_dispatch": "running",
+      "leases": [
+        {
+          "id": "8dd88241-6164-484d-8fa7-b120613e760e",
+          "owner_id": "p5-e2e-dispatcher-62060cdd",
+          "lease_status": "active",
+          "acquired_at": "2026-12-31T09:29:15.889732+00:00",
+          "expires_at": "2026-12-31T10:29:15.889732+00:00"
+        }
+      ]
+    },
+    "7_runtime_execute": {
+      "execution_id": "54070458-18a3-4dad-8375-f93a585b6195",
+      "execution_code": "CFAP-EXEC-013436",
+      "runtime_execution_id": "session_QBemg1gi4XZSnBRKxtXGH",
+      "runtime_type": "openma",
+      "openma_url": "http://127.0.0.1:8787",
+      "openma_agent_id": "agent_P2jXKAhrt0MwxwGdg2yb9",
+      "openma_environment_id": "env_Nz5bcrx8sPIcNjJT10Fj0",
+      "started_at": "2026-12-31T09:29:18.749831+00:00"
+    },
+    "9_event_worker": {
+      "execution_events_total": 19,
+      "processed_events": 19,
+      "unprocessed_events": 0,
+      "event_type_counts": {
+        "execution_created": 1,
+        "status_changed": 2,
+        "user_message": 1,
+        "session_running": 1,
+        "model_called": 2,
+        "agent.thinking": 2,
+        "tool_called": 1,
+        "model_completed": 2,
+        "session_usage": 2,
+        "tool_completed": 2,
+        "agent_message": 1,
+        "session_idle": 1,
+        "result_recorded": 1
+      },
+      "loop_errors": []
+    },
+    "10_execution_status": {
+      "status": "completed",
+      "started_at": "2026-12-31T09:29:18.749831+00:00",
+      "finished_at": "2026-12-31T09:38:04.704448+00:00",
+      "error_code": null,
+      "error_message": null
+    },
+    "11_task_status": {
+      "status": "awaiting_approval",
+      "started_at": "2026-12-31T09:29:15.892800+00:00",
+      "completed_at": null
+    },
+    "8_agent_tool_call": {
+      "tool_called_count": 1,
+      "tool_completed_count": 2,
+      "events": [
+        {
+          "event_id": "b4cc2035-1162-40d4-8196-b675515f97c5",
+          "event_type": "tool_called",
+          "runtime_event_id": "call_n6zc8pbk",
+          "sequence_no": null,
+          "payload_type": "agent.tool_use",
+          "payload_name": "bash"
+        },
+        {
+          "event_id": "6ecb0cc9-480f-4558-8f67-63943842c418",
+          "event_type": "tool_completed",
+          "runtime_event_id": "sevt_req_43b7a6f9f21cd6798e7d018239a34f97b4aa66739dea59acda54e10b7cf55b47_0",
+          "sequence_no": null,
+          "payload_type": "user.tool_result",
+          "payload_name": null
+        },
+        {
+          "event_id": "01973af0-1cca-4b3f-8115-135adaaa5f08",
+          "event_type": "tool_completed",
+          "runtime_event_id": "sevt_ECmH-R8QD5QDhqA5o2kQL",
+          "sequence_no": null,
+          "payload_type": "agent.tool_result",
+          "payload_name": null
+        }
+      ]
+    },
+    "12_model_usage": {
+      "usage_count": 2,
+      "input_tokens_total": 5168,
+      "output_tokens_total": 2276,
+      "usages": [
+        {
+          "usage_id": "5642271f-7f3f-472d-a774-4cd10fe45aed",
+          "execution_id": "54070458-18a3-4dad-8375-f93a585b6195",
+          "model_id": "c8b7be89-cf6b-45f4-bded-3b06c55a038d",
+          "provider": null,
+          "provider_request_id": "sevt_psajXHyW4ds8gUfZeJZFt",
+          "input_tokens": 1672,
+          "output_tokens": 1808,
+          "cached_input_tokens": 0,
+          "usage_source": "runtime_reported",
+          "occurred_at": "2026-12-31T09:35:30.982000+00:00"
+        },
+        {
+          "usage_id": "c6af5638-819f-45cf-87c4-a932ea5e737f",
+          "execution_id": "54070458-18a3-4dad-8375-f93a585b6195",
+          "model_id": "c8b7be89-cf6b-45f4-bded-3b06c55a038d",
+          "provider": null,
+          "provider_request_id": "sevt_a3FGdr_CMGgV0wTQaGIG_",
+          "input_tokens": 3496,
+          "output_tokens": 468,
+          "cached_input_tokens": 0,
+          "usage_source": "runtime_reported",
+          "occurred_at": "2026-12-31T09:38:00.868000+00:00"
+        }
+      ]
+    },
+    "13_cost_ledger": {
+      "ledger_count": 2,
+      "total_amount": "0.001799400000",
+      "entries": [
+        {
+          "ledger_entry_id": "9511e96a-6636-475c-a3ca-0f077df76fdb",
+          "task_id": "ec1e48f5-b020-4f6d-be71-6fb2fa6e0164",
+          "execution_id": "54070458-18a3-4dad-8375-f93a585b6195",
+          "usage_id": "5642271f-7f3f-472d-a774-4cd10fe45aed",
+          "cost_type": "llm_usage",
+          "quantity": "3480.00000000",
+          "unit_price": "3.05862E-7",
+          "amount": "0.001064400000",
+          "currency": "USD",
+          "amount_base": "0.001064400000",
+          "pricing_version": "v1",
+          "idempotency_key": "5642271f-7f3f-472d-a774-4cd10fe45aed:llm_usage:v1",
+          "created_at": "2026-12-31T09:35:35.820485+00:00"
+        },
+        {
+          "ledger_entry_id": "f538d9ce-90db-462f-a014-23c3ee5e6578",
+          "task_id": "ec1e48f5-b020-4f6d-be71-6fb2fa6e0164",
+          "execution_id": "54070458-18a3-4dad-8375-f93a585b6195",
+          "usage_id": "c6af5638-819f-45cf-87c4-a932ea5e737f",
+          "cost_type": "llm_usage",
+          "quantity": "3964.00000000",
+          "unit_price": "1.85419E-7",
+          "amount": "0.000735000000",
+          "currency": "USD",
+          "amount_base": "0.000735000000",
+          "pricing_version": "v1",
+          "idempotency_key": "c6af5638-819f-45cf-87c4-a932ea5e737f:llm_usage:v1",
+          "created_at": "2026-12-31T09:38:04.641186+00:00"
+        }
+      ]
+    },
+    "14_output": {
+      "output": {
+        "text": "CFAP_P5_E2E_OK",
+        "content": [
+          {
+            "text": "CFAP_P5_E2E_OK",
+            "type": "text"
+          }
+        ],
+        "message_event_id": "sevt-uugdnpxnry5bevx6",
+        "runtime_session_id": "session_QBemg1gi4XZSnBRKxtXGH"
+      },
+      "output_text": "CFAP_P5_E2E_OK",
+      "contains_CFAP_P5_E2E_OK": true,
+      "artifacts_count": 0,
+      "note": "当前 P1–P4 未实现 artifacts 写入器，执行产物以 executions.output 为准；artifacts 表计数如实记录"
+    },
+    "15_user_query": {
+      "task_code": "CFAP-TASK-020329",
+      "task_status": "awaiting_approval",
+      "task_actual_cost": "0.00179940",
+      "execution_code": "CFAP-EXEC-013436",
+      "execution_status": "completed",
+      "execution_actual_cost": "0.00179940",
+      "task_event_types": [
+        "created",
+        "submitted",
+        "dispatched",
+        "execution_created",
+        "execution_started",
+        "execution_completed",
+        "awaiting_approval",
+        "approval_requested"
+      ],
+      "execution_event_type_counts": {
+        "execution_created": 1,
+        "status_changed": 2,
+        "user_message": 1,
+        "session_running": 1,
+        "model_called": 2,
+        "agent.thinking": 2,
+        "tool_called": 1,
+        "model_completed": 2,
+        "session_usage": 2,
+        "tool_completed": 2,
+        "agent_message": 1,
+        "session_idle": 1,
+        "result_recorded": 1
+      },
+      "task_cost": {
+        "task_id": "ec1e48f5-b020-4f6d-be71-6fb2fa6e0164",
+        "task_code": "CFAP-TASK-020329",
+        "status": "awaiting_approval",
+        "budget_limit": "5.00000000",
+        "actual_cost": "0.00179940",
+        "ledger_cost": "0.001799400000",
+        "difference": "0.000000000000",
+        "remaining_budget": "4.99820060",
+        "budget_exceeded": false,
+        "execution_count": 1,
+        "usage_count": 2,
+        "input_tokens": 5168,
+        "output_tokens": 2276,
+        "by_execution": [
+          {
+            "bucket": "54070458-18a3-4dad-8375-f93a585b6195",
+            "entry_count": 2,
+            "amount": "0.001799400000",
+            "quantity": "7444.00000000",
+            "cost_type_count": 1,
+            "quantity_mixed_units": false
+          }
+        ],
+        "by_model": [
+          {
+            "bucket": "c8b7be89-cf6b-45f4-bded-3b06c55a038d",
+            "entry_count": 2,
+            "amount": "0.001799400000",
+            "quantity": "7444.00000000",
+            "cost_type_count": 1,
+            "quantity_mixed_units": false
+          }
+        ],
+        "by_cost_type": [
+          {
+            "bucket": "llm_usage",
+            "entry_count": 2,
+            "amount": "0.001799400000",
+            "quantity": "7444.00000000",
+            "cost_type_count": 1,
+            "quantity_mixed_units": false
+          }
+        ],
+        "alerts": [],
+        "generated_at": "2026-12-31T09:38:04.768913+00:00"
+      },
+      "execution_cost": {
+        "execution_id": "54070458-18a3-4dad-8375-f93a585b6195",
+        "task_id": "ec1e48f5-b020-4f6d-be71-6fb2fa6e0164",
+        "status": "completed",
+        "model_id": "c8b7be89-cf6b-45f4-bded-3b06c55a038d",
+        "estimated_cost": null,
+        "actual_cost": "0.00179940",
+        "ledger_cost": "0.001799400000",
+        "difference": "0.000000000000",
+        "usage_count": 2,
+        "ledger_entry_count": 2,
+        "input_tokens": 5168,
+        "output_tokens": 2276,
+        "by_cost_type": [
+          {
+            "bucket": "llm_usage",
+            "entry_count": 2,
+            "amount": "0.001799400000",
+            "quantity": "7444.00000000",
+            "cost_type_count": 1,
+            "quantity_mixed_units": false
+          }
+        ],
+        "alerts": [],
+        "generated_at": "2026-12-31T09:38:04.771963+00:00"
+      },
+      "cost_reconcile": {
+        "execution_id": "54070458-18a3-4dad-8375-f93a585b6195",
+        "task_id": "ec1e48f5-b020-4f6d-be71-6fb2fa6e0164",
+        "status": "ok",
+        "usage_count": 2,
+        "ledger_entry_count": 2,
+        "input_tokens": 5168,
+        "output_tokens": 2276,
+        "expected_cost": "0.001799400000",
+        "ledger_cost": "0.001799400000",
+        "difference": "0.000000000000",
+        "missing_ledger_usage_ids": [],
+        "unknown_pricing_usage_ids": [],
+        "orphan_ledger_ids": [],
+        "execution_actual_cost_before": "0.00179940",
+        "execution_actual_cost": "0.00179940",
+        "task_actual_cost_before": "0.00179940",
+        "task_actual_cost": "0.00179940",
+        "task_ledger_cost": "0.001799400000",
+        "task_difference": "0.000000000000",
+        "executions_actual_total": "0.00179940",
+        "alerts": []
+      },
+      "cost_report": {
+        "report_type": "single_task",
+        "group_by": "task",
+        "filters": {
+          "task_id": "ec1e48f5-b020-4f6d-be71-6fb2fa6e0164",
+          "execution_id": null,
+          "model_id": null,
+          "agent_id": null,
+          "cost_type": null,
+          "start_at": null,
+          "end_at": null,
+          "period": null,
+          "limit": 1000
+        },
+        "amount_basis": "amount_base",
+        "mixed_currency": false,
+        "notes": [],
+        "totals": {
+          "amount": "0.001799400000",
+          "amount_basis": "amount_base",
+          "entry_count": 2,
+          "quantity": "7444.00000000",
+          "quantity_by_cost_type": {
+            "llm_usage": "7444.00000000"
+          },
+          "quantity_mixed_units": false,
+          "mixed_currency": false,
+          "currencies": [
+            "USD"
+          ]
+        },
+        "rows": [
+          {
+            "bucket": "ec1e48f5-b020-4f6d-be71-6fb2fa6e0164",
+            "entry_count": 2,
+            "amount": "0.001799400000",
+            "quantity": "7444.00000000",
+            "cost_type_count": 1,
+            "quantity_mixed_units": false
+          }
+        ],
+        "generated_at": "2026-12-31T09:38:04.820553+00:00"
+      },
+      "openma_session": {
+        "id": "session_QBemg1gi4XZSnBRKxtXGH",
+        "agent": {
+          "id": "agent_P2jXKAhrt0MwxwGdg2yb9",
+          "description": null,
+          "execution_identity": {
+            "type": "service_account"
+          },
+          "mcp_servers": [],
+          "model": {
+            "id": "qwen3:4b-16k"
+          },
+          "multiagent": null,
+          "name": "p0-tool",
+          "skills": [],
+          "system": "你是命令行助手。需要执行命令时调用 bash 工具，不要自己编造输出。",
+          "tools": [
+            {
+              "configs": [
+                {
+                  "enabled": true,
+                  "name": "bash",
+                  "permission_policy": {
+                    "type": "always_allow"
+                  },
+                  "type": "bash"
+                }
+              ],
+              "default_config": {
+                "enabled": true,
+                "permission_policy": {
+                  "type": "always_allow"
+                }
+              },
+              "type": "agent_toolset_20260401"
+            }
+          ],
+          "type": "agent",
+          "version": 1
+        },
+        "archived_at": null,
+        "budget": null,
+        "created_at": "2026-12-31T09:29:15.907Z",
+        "environment_id": "env_Nz5bcrx8sPIcNjJT10Fj0",
+        "metadata": {
+          "cfap_execution_id": "54070458-18a3-4dad-8375-f93a585b6195",
+          "cfap_task_id": "ec1e48f5-b020-4f6d-be71-6fb2fa6e0164"
+        },
+        "outcome_evaluations": [],
+        "resources": [],
+        "stats": {},
+        "status": "idle",
+        "title": "CFAP P5 端到端验收：用 bash 工具执行 echo CFAP_P5_E2E_OK 并原样回复输出",
+        "type": "session",
+        "updated_at": "2026-12-31T09:38:02.740Z",
+        "usage": {
+          "input_tokens": 5168,
+          "output_tokens": 2276
+        },
+        "vault_ids": [],
+        "runtime_session_id": "session_QBemg1gi4XZSnBRKxtXGH"
+      }
+    },
+    "16_manual_acceptance": {
+      "pending_approval": {
+        "approval_id": "715771af-8500-467a-a7ba-15bd6087dab7",
+        "approval_type": "final_acceptance",
+        "status": "pending",
+        "requested_by": "event_worker",
+        "created_at": "2026-12-31T09:38:04.699500+00:00"
+      },
+      "approval_after_approve": {
+        "approval_id": "715771af-8500-467a-a7ba-15bd6087dab7",
+        "status": "approved",
+        "decision": "approved",
+        "reviewed_by": "p5-acceptor",
+        "reason": "P5 端到端验收通过：任务完成、工具已调用、用量与成本已落账",
+        "reviewed_at": "2026-12-31T09:38:04.848575+00:00"
+      },
+      "task_status_after_approval": "accepted",
+      "completed_at": "2026-12-31T09:38:04.849654+00:00"
+    }
+  },
+  "poll_count": 103,
+  "event_loop_errors": [],
+  "task_status_after_execution": "awaiting_approval",
+  "execution_status_after_execution": "completed",
+  "task_id": "ec1e48f5-b020-4f6d-be71-6fb2fa6e0164",
+  "task_code": "CFAP-TASK-020329",
+  "execution_id": "54070458-18a3-4dad-8375-f93a585b6195",
+  "execution_code": "CFAP-EXEC-013436",
+  "runtime_execution_id": "session_QBemg1gi4XZSnBRKxtXGH",
+  "output_text": "CFAP_P5_E2E_OK",
+  "contains_CFAP_P5_E2E_OK": true,
+  "model_usages": [
+    {
+      "usage_id": "5642271f-7f3f-472d-a774-4cd10fe45aed",
+      "execution_id": "54070458-18a3-4dad-8375-f93a585b6195",
+      "model_id": "c8b7be89-cf6b-45f4-bded-3b06c55a038d",
+      "provider": null,
+      "provider_request_id": "sevt_psajXHyW4ds8gUfZeJZFt",
+      "input_tokens": 1672,
+      "output_tokens": 1808,
+      "cached_input_tokens": 0,
+      "usage_source": "runtime_reported",
+      "occurred_at": "2026-12-31T09:35:30.982000+00:00"
+    },
+    {
+      "usage_id": "c6af5638-819f-45cf-87c4-a932ea5e737f",
+      "execution_id": "54070458-18a3-4dad-8375-f93a585b6195",
+      "model_id": "c8b7be89-cf6b-45f4-bded-3b06c55a038d",
+      "provider": null,
+      "provider_request_id": "sevt_a3FGdr_CMGgV0wTQaGIG_",
+      "input_tokens": 3496,
+      "output_tokens": 468,
+      "cached_input_tokens": 0,
+      "usage_source": "runtime_reported",
+      "occurred_at": "2026-12-31T09:38:00.868000+00:00"
+    }
+  ],
+  "cost_ledger": [
+    {
+      "ledger_entry_id": "9511e96a-6636-475c-a3ca-0f077df76fdb",
+      "task_id": "ec1e48f5-b020-4f6d-be71-6fb2fa6e0164",
+      "execution_id": "54070458-18a3-4dad-8375-f93a585b6195",
+      "usage_id": "5642271f-7f3f-472d-a774-4cd10fe45aed",
+      "cost_type": "llm_usage",
+      "quantity": "3480.00000000",
+      "unit_price": "3.05862E-7",
+      "amount": "0.001064400000",
+      "currency": "USD",
+      "amount_base": "0.001064400000",
+      "pricing_version": "v1",
+      "idempotency_key": "5642271f-7f3f-472d-a774-4cd10fe45aed:llm_usage:v1",
+      "created_at": "2026-12-31T09:35:35.820485+00:00"
+    },
+    {
+      "ledger_entry_id": "f538d9ce-90db-462f-a014-23c3ee5e6578",
+      "task_id": "ec1e48f5-b020-4f6d-be71-6fb2fa6e0164",
+      "execution_id": "54070458-18a3-4dad-8375-f93a585b6195",
+      "usage_id": "c6af5638-819f-45cf-87c4-a932ea5e737f",
+      "cost_type": "llm_usage",
+      "quantity": "3964.00000000",
+      "unit_price": "1.85419E-7",
+      "amount": "0.000735000000",
+      "currency": "USD",
+      "amount_base": "0.000735000000",
+      "pricing_version": "v1",
+      "idempotency_key": "c6af5638-819f-45cf-87c4-a932ea5e737f:llm_usage:v1",
+      "created_at": "2026-12-31T09:38:04.641186+00:00"
+    }
+  ],
+  "approval_id": "715771af-8500-467a-a7ba-15bd6087dab7",
+  "final_task_status": "accepted",
+  "final_execution_status": "completed"
+}

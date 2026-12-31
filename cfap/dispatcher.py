@@ -53,6 +53,7 @@ from .execution_manager import ExecutionManager
 from .lease_manager import LeaseManager
 from .model_router import ModelRouter
 from .models import Execution, Task, TaskLease
+from .observability import configure_logging
 from .openma_adapter import OpenMAAdapter
 from .repo import agent_sessions as agent_sessions_repo
 from .repo import as_uuid
@@ -667,13 +668,19 @@ class Dispatcher:
             execution = self._force_execution_to_running(execution, lease_token=lease_token)
         if execution.status != "running":
             return execution
-        return self.executions.record_execution_result(
+        completed = self.executions.record_execution_result(
             execution.id,
             output,
             status="completed",
             lease_token=lease_token,
             actor=self.owner_id,
         )
+        logger.info(
+            "执行完成: task_id=%s execution_id=%s",
+            execution.task_id,
+            execution.id,
+        )
+        return completed
 
     def _fail_execution(
         self,
@@ -693,7 +700,7 @@ class Dispatcher:
         if execution.status != "running":
             return execution
         message = str(error_message)[:2000] if error_message is not None else None
-        return self.executions.record_execution_error(
+        failed = self.executions.record_execution_error(
             execution.id,
             error_code[:64],
             message,
@@ -701,6 +708,13 @@ class Dispatcher:
             lease_token=lease_token,
             actor=self.owner_id,
         )
+        logger.warning(
+            "执行失败: task_id=%s execution_id=%s error_code=%s",
+            execution.task_id,
+            execution.id,
+            error_code[:64],
+        )
+        return failed
 
     # ------------------------------------------------------------------ 内部：结束 / 失败处理
     def _finish_task_completed(
@@ -1224,6 +1238,13 @@ class Dispatcher:
             per_agent[agent_id] += 1
             if model_id is not None:
                 per_model[model_id] += 1
+            logger.info(
+                "认领任务: task_id=%s task_code=%s owner_id=%s lease_id=%s",
+                task.id,
+                task.task_code,
+                self.owner_id,
+                lease.id,
+            )
 
             executions = executions_repo.list_by_task(self.conn, task.id)
             active = [e for e in executions if e.status not in EXECUTION_FINAL_STATUSES]
@@ -1497,6 +1518,13 @@ class Dispatcher:
         except (LeaseLost, InvalidTransition):
             # 任务状态由后续对账修正（Execution 已有 runtime_execution_id，不会重复提交）
             pass
+        logger.info(
+            "启动执行: task_id=%s task_code=%s execution_id=%s runtime_execution_id=%s",
+            task.id,
+            task.task_code,
+            running.id,
+            runtime_execution_id,
+        )
         result.started.append(task.id)
         return running
 
@@ -1751,6 +1779,7 @@ def _build_adapter(args: argparse.Namespace) -> RuntimeAdapter:
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    configure_logging()
     adapter = _build_adapter(args)
 
     if args.health_check:

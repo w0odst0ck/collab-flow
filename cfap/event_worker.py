@@ -434,6 +434,15 @@ class EventWorker:
                     execution_status=fresh_execution.status if fresh_execution else None,
                 )
                 result["outcome"] = outcome
+                logger.info(
+                    "事件已处理: event_id=%s execution_id=%s event_type=%s "
+                    "outcome=%s execution_status=%s",
+                    event.id,
+                    event.execution_id,
+                    event.event_type,
+                    outcome,
+                    fresh_execution.status if fresh_execution else None,
+                )
                 return result
         except Exception as exc:
             if event_missing:

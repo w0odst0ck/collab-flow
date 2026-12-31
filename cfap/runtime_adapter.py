@@ -15,6 +15,7 @@ CFAP-03 §5.2 列出 8 个方法；本模块按 P1-B 任务书把其中 6 个作
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 import uuid
@@ -27,6 +28,8 @@ __all__ = [
     "RuntimeAdapter",
     "StubRuntimeAdapter",
 ]
+
+logger = logging.getLogger(__name__)
 
 
 class RuntimeAdapter(ABC):

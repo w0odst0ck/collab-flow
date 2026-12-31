@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from datetime import datetime, timedelta
 
@@ -25,6 +26,8 @@ DEFAULT_LEASE_TTL_MS = 60_000
 DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000
 
 _ACTIVE_LEASE_UNIQUE_INDEX = "uq_task_leases_active_task"
+
+logger = logging.getLogger(__name__)
 
 
 class LeaseManager:
@@ -102,6 +105,13 @@ class LeaseManager:
                 if constraint == _ACTIVE_LEASE_UNIQUE_INDEX:
                     raise LeaseHeld(f"Task {task_id} 已存在有效租约") from exc
                 raise
+        logger.info(
+            "租约认领: task_id=%s owner_id=%s lease_id=%s expires_at=%s",
+            task_uuid,
+            owner_id,
+            lease.id,
+            expires_at.isoformat(),
+        )
         return lease
 
     def renew(
@@ -152,6 +162,7 @@ class LeaseManager:
             updated = leases_repo.release(self.conn, lease.id, released_at=now)
             if updated is None:
                 raise LeaseLost("租约释放失败：租约已不是 active")
+            logger.info("租约释放: task_id=%s lease_id=%s", task_uuid, updated.id)
             return updated
 
     def verify(self, token, *, task_id=None, now: datetime | None = None) -> TaskLease:
@@ -189,7 +200,10 @@ class LeaseManager:
         """
         now = self._now(now)
         with transaction(self.conn):
-            return leases_repo.expire_stale(self.conn, now)
+            expired = leases_repo.expire_stale(self.conn, now)
+        if expired:
+            logger.info("回收过期租约: count=%s", len(expired))
+        return expired
 
     def list_leases(self, task_id) -> list[TaskLease]:
         return leases_repo.list_by_task(self.conn, task_id)

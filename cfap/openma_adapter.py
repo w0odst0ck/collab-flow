@@ -39,6 +39,7 @@ OpenMA（open-managed-agents）没有独立的 "execution" 资源：**一次执�
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import urllib.error
 import urllib.parse
@@ -57,6 +58,8 @@ __all__ = [
 ]
 
 DEFAULT_BASE_URL = "http://localhost:8787"
+
+logger = logging.getLogger(__name__)
 
 # CFAP-03 §5.4 能力集合（固定 10 个字段）
 CAPABILITY_FIELDS: tuple[str, ...] = (
@@ -132,6 +135,18 @@ def _decode_body(raw: bytes) -> Any:
         return raw.decode("utf-8", errors="replace")
 
 
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def _open_url(request: urllib.request.Request, *, timeout: float):
+    """打开 HTTP 请求；本机回环地址绕开 HTTP_PROXY（本机服务不应走代理）。"""
+    host = urllib.parse.urlparse(request.full_url).hostname or ""
+    if host.lower() in _LOOPBACK_HOSTS:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        return opener.open(request, timeout=timeout)
+    return urllib.request.urlopen(request, timeout=timeout)
+
+
 class UrllibTransport:
     """默认 HTTP transport（标准库 urllib.request，本环境无 requests）。
 
@@ -156,7 +171,7 @@ class UrllibTransport:
         request_headers.setdefault("Accept", "application/json")
         req = urllib.request.Request(url, data=data, headers=request_headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as response:
+            with _open_url(req, timeout=timeout) as response:
                 return int(response.status), _decode_body(response.read())
         except urllib.error.HTTPError as exc:  # 4xx / 5xx
             body = None
@@ -350,11 +365,20 @@ class OpenMAAdapter(RuntimeAdapter):
     def health_check(self) -> bool:
         try:
             payload = self._request("GET", "/health", timeout=min(self.timeout_s, 10.0))
-        except Exception:  # noqa: BLE001 - 接口约定：任何失败都返回 False
+        except Exception as exc:  # noqa: BLE001 - 接口约定：任何失败都返回 False
+            logger.warning("OpenMA 健康检查失败: base_url=%s error=%s", self.base_url, exc)
             return False
         if not isinstance(payload, Mapping):
+            logger.warning("OpenMA 健康检查返回非对象: base_url=%s", self.base_url)
             return False
-        return str(payload.get("status", "")).strip().lower() == "ok"
+        ok = str(payload.get("status", "")).strip().lower() == "ok"
+        if not ok:
+            logger.warning(
+                "OpenMA 健康检查状态异常: base_url=%s status=%s",
+                self.base_url,
+                payload.get("status"),
+            )
+        return ok
 
     # ------------------------------------------------------------------ RuntimeAdapter：Session
     def create_session(self, request) -> dict:
@@ -374,6 +398,11 @@ class OpenMAAdapter(RuntimeAdapter):
         if existing is not None and existing.get("id"):
             session_id = str(existing["id"])
             self._remember_session(execution_id, session_id)
+            logger.info(
+                "复用已有 OpenMA session: execution_id=%s session_id=%s",
+                execution_id,
+                session_id,
+            )
             return {
                 "runtime_session_id": session_id,
                 "runtime_execution_id": session_id,
@@ -401,6 +430,13 @@ class OpenMAAdapter(RuntimeAdapter):
             )
         session_id = str(payload["id"])
         self._remember_session(execution_id, session_id)
+        logger.info(
+            "创建 OpenMA session: execution_id=%s session_id=%s agent=%s environment_id=%s",
+            execution_id,
+            session_id,
+            agent_id,
+            environment_id,
+        )
         return {
             "runtime_session_id": session_id,
             "runtime_execution_id": session_id,
@@ -555,6 +591,12 @@ class OpenMAAdapter(RuntimeAdapter):
             headers=headers or None,
         )
         events = payload.get("data") if isinstance(payload, Mapping) else None
+        logger.info(
+            "提交 OpenMA 执行: execution_id=%s session_id=%s event_count=%s",
+            execution_id,
+            session_id,
+            len(events) if isinstance(events, list) else 0,
+        )
         return {
             "runtime_execution_id": session_id,
             "runtime_session_id": session_id,

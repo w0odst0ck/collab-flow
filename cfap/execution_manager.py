@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from collections.abc import Mapping
 from typing import Any
@@ -34,6 +35,8 @@ from .state_machine import (
 )
 
 _INTERNAL_EVENT_PREFIX = "cfap:internal:"
+
+logger = logging.getLogger(__name__)
 
 
 def _internal_runtime_event_id(event_type: str) -> str:
@@ -350,6 +353,15 @@ class ExecutionManager:
                 event_cursor=event_cursor,
                 processed=True,
             )
+        logger.info(
+            "Execution 状态变更: execution_id=%s task_id=%s %s -> %s event=%s actor=%s",
+            updated.id,
+            updated.task_id,
+            execution.status,
+            to_status,
+            event_type,
+            actor,
+        )
         return updated
 
     def update_execution_status(

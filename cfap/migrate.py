@@ -29,10 +29,18 @@ from pathlib import Path
 if __package__ in (None, ""):  # 允许 `python cfap/migrate.py` 直接运行
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from cfap import db  # type: ignore[no-redef]
+    from cfap.observability import (  # type: ignore[no-redef]
+        configure_logging,
+        get_logger,
+        log_event,
+    )
 else:
     from . import db
+    from .observability import configure_logging, get_logger, log_event
 
 MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
+
+logger = get_logger(__name__)
 
 _SCHEMA_MIGRATIONS_DDL = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -414,6 +422,13 @@ def migrate(
             if verbose:
                 state = "re-applied (forced)" if recorded else "applied"
                 print(f"[migrate] {path.name} ... {state} ({elapsed_ms:.0f} ms)")
+            log_event(
+                logger,
+                "migration_applied",
+                filename=path.name,
+                state="re-applied" if recorded else "applied",
+                elapsed_ms=round(elapsed_ms, 1),
+            )
             executed.append(path.name)
 
         if validate:
@@ -435,6 +450,13 @@ def migrate(
                     f"({tables} tables, {cols} columns, {cons} constraints, "
                     f"{idxs} indexes, {trgs} triggers)"
                 )
+        log_event(
+            logger,
+            "migration_complete",
+            applied=executed,
+            skipped=skipped,
+            validated=bool(validate),
+        )
         if verbose:
             print(
                 f"[migrate] done: applied {len(executed)} migration file(s), "
@@ -465,6 +487,7 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+    configure_logging()
     try:
         migrate(force=force)
     except Exception as exc:  # noqa: BLE001 - CLI 顶层

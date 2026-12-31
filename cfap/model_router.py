@@ -517,6 +517,13 @@ class ModelRouter:
     ) -> dict:
         estimated = self.estimate_cost(task, model.id)
         cfg = dict(model.config or {})
+        logger.info(
+            "模型路由: task_id=%s model_id=%s model_name=%s strategy=%s",
+            _task_get(task, "id"),
+            model.id,
+            model.model_name,
+            strategy,
+        )
         return {
             "model_id": str(model.id),
             "provider": model.provider,

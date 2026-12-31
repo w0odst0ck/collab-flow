@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -23,6 +24,8 @@ from .repo import as_uuid
 from .repo import events as events_repo
 from .repo import tasks as tasks_repo
 from .state_machine import TASK_TERMINAL_STATUSES, validate_task_transition
+
+logger = logging.getLogger(__name__)
 
 # 允许修改 execution_config 的状态：任务尚未进入执行流程
 EXECUTION_CONFIG_EDITABLE_STATUSES: frozenset[str] = frozenset({"draft", "pending_review", "queued"})
@@ -255,6 +258,7 @@ class TaskManager:
                 event_data={"task_code": task.task_code, "request_id": request_id},
                 actor=actor,
             )
+            logger.info("创建任务: task_id=%s task_code=%s", task.id, task.task_code)
             return task
 
     def get_task(self, task_id) -> Task:
@@ -305,6 +309,15 @@ class TaskManager:
             to_status=to_status,
             event_data=jsonable(dict(event_data or {})),
             actor=self._validate_actor(actor),
+        )
+        logger.info(
+            "任务状态变更: task_id=%s task_code=%s %s -> %s event=%s actor=%s",
+            updated.id,
+            updated.task_code,
+            task.status,
+            to_status,
+            event_type,
+            actor,
         )
         return updated
 

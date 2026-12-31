@@ -1,0 +1,6 @@
+# 本机运行时文件（不入仓）
+.env
+logs/
+run/
+# 备份输出（若 CFAP_BACKUP_DIR 指向 deploy/backups 也不入仓）
+backups/

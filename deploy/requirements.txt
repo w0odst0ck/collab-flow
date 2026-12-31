@@ -1,0 +1,2 @@
+# CFAP Dispatcher 容器运行依赖（与宿主机 ~/venvs/cfap 保持一致）
+psycopg[binary]>=3.1,<4

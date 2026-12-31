@@ -47,6 +47,7 @@ from .errors import (
     ValidationError,
 )
 from .models import Approval
+from .observability import log_security_event
 from .repo import approvals as approvals_repo
 from .repo import events as events_repo
 from .repo import executions as executions_repo
@@ -387,6 +388,15 @@ class ApprovalManager:
                 },
                 actor=requested_by,
             )
+            log_security_event(
+                "approval_requested",
+                actor=requested_by,
+                task_id=str(task.id),
+                execution_id=str(execution_id) if execution_id is not None else None,
+                status=approval.status,
+                approval_id=str(approval.id),
+                approval_type=approval_type,
+            )
             return approval
 
     # ------------------------------------------------------------------ 查询
@@ -617,6 +627,20 @@ class ApprovalManager:
                     event_data=self._transition_event_data(updated, reviewer, reason),
                     actor=reviewer,
                 )
+            log_security_event(
+                "approval_decision",
+                actor=reviewer,
+                task_id=str(task.id),
+                execution_id=(
+                    str(approval.execution_id)
+                    if approval.execution_id is not None
+                    else None
+                ),
+                status=decision,
+                approval_id=str(updated.id),
+                approval_type=updated.approval_type,
+                reason=reason,
+            )
             return updated
 
     def approve(self, approval_id, reviewer, *, reason=None) -> Approval:

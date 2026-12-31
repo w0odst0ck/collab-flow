@@ -1,0 +1,123 @@
+# =============================================================================
+# CFAP Docker Compose 部署文件（CFAP-01 §8 / CFAP-04 §3 / CFAP-05 §8.2）
+#
+# 说明（务实的 P5 范围）：
+# - 本文件定义一套**独立的**部署（project 名 `cfap-deploy`）：
+#     cfap-postgres   PostgreSQL 18（新建卷 cfap_pgdata，新端口 55450）
+#     cfap-dispatcher Dispatcher 常驻进程（镜像 build 自 deploy/Dockerfile，
+#                     挂载仓库源码；entrypoint 先 migrate 再启动）
+# - 现有本机 `cfap-postgres`（127.0.0.1:55440，数据在里面）**不会被本文件影响**：
+#   本文件不设置 container_name（容器名会是 cfap-deploy-cfap-postgres-1），
+#   端口用 55450、卷用 cfap_pgdata；不要对本文件执行 `docker compose down -v`。
+# - OpenMA（本机 ~/opt/openma，:8787）与 Ollama（:11434）是外部服务，
+#   本文件不容器化它们（见文件末尾注释）。
+# - 语法校验：docker compose -f deploy/compose.yaml config -q
+# - 真正启动一套新环境前请复制 .env.example -> .env 并替换占位口令。
+# - 容器内使用独立变量 CFAP_DISPATCHER_DATABASE_URL / CFAP_OPENMA_CONTAINER_URL，
+#   宿主 deploy/.env 的 CFAP_DATABASE_URL / CFAP_OPENMA_URL 指向 127.0.0.1，不会注入容器。
+# =============================================================================
+
+name: cfap-deploy
+
+services:
+  cfap-postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${CFAP_PG_USER:-cfap}
+      # 占位默认值；正式部署请在 deploy/.env 中替换真实口令
+      POSTGRES_PASSWORD: ${CFAP_PG_PASSWORD:-CHANGE_ME_DB_PASSWORD}
+      POSTGRES_DB: ${CFAP_PG_DB:-cfap}
+      TZ: UTC
+    ports:
+      # 用新端口 55450，避免与现有本机 cfap-postgres（55440）冲突
+      - "127.0.0.1:${CFAP_PG_HOST_PORT:-55450}:5432"
+    volumes:
+      # PG18 数据卷必须挂 /var/lib/postgresql（不能挂 .../data）
+      - cfap_pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${CFAP_PG_USER:-cfap} -d ${CFAP_PG_DB:-cfap}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - cfap-net
+
+  cfap-dispatcher:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: cfap-dispatcher:local
+    restart: unless-stopped
+    working_dir: /app
+    depends_on:
+      cfap-postgres:
+        condition: service_healthy
+    environment:
+      # 容器内 DSN：只接受容器专用变量；为空时由 entrypoint 用下面 CFAP_PG_* 构造
+      # （宿主 .env 的 CFAP_DATABASE_URL 指向 127.0.0.1:55440，绝不能泄漏进容器）
+      CFAP_DATABASE_URL: ${CFAP_DISPATCHER_DATABASE_URL:-}
+      CFAP_PG_USER: ${CFAP_PG_USER:-cfap}
+      CFAP_PG_PASSWORD: ${CFAP_PG_PASSWORD:-CHANGE_ME_DB_PASSWORD}
+      CFAP_PG_DB: ${CFAP_PG_DB:-cfap}
+      CFAP_DB_HOST: cfap-postgres
+      CFAP_DB_PORT: "5432"
+      # 容器内访问宿主机 OpenMA：用独立变量，避免宿主 CFAP_OPENMA_URL=127.0.0.1 泄漏
+      CFAP_OPENMA_URL: ${CFAP_OPENMA_CONTAINER_URL:-http://host.docker.internal:8787}
+      CFAP_OPENMA_AGENT: ${CFAP_OPENMA_AGENT:-}
+      CFAP_OPENMA_ENV: ${CFAP_OPENMA_ENV:-}
+      CFAP_LOG_LEVEL: ${CFAP_LOG_LEVEL:-INFO}
+      CFAP_LOG_FORMAT: ${CFAP_LOG_FORMAT:-text}
+      CFAP_DISPATCHER_POLL_INTERVAL_S: ${CFAP_DISPATCHER_POLL_INTERVAL_S:-1.0}
+      CFAP_DISPATCHER_MAX_CONCURRENCY: ${CFAP_DISPATCHER_MAX_CONCURRENCY:-2}
+      CFAP_DISPATCHER_MAX_CONCURRENCY_PER_AGENT: ${CFAP_DISPATCHER_MAX_CONCURRENCY_PER_AGENT:-1}
+      CFAP_DISPATCHER_MAX_CONCURRENCY_PER_MODEL: ${CFAP_DISPATCHER_MAX_CONCURRENCY_PER_MODEL:-2}
+      CFAP_DISPATCHER_LEASE_TTL_MS: ${CFAP_DISPATCHER_LEASE_TTL_MS:-60000}
+      CFAP_GLOBAL_BUDGET: ${CFAP_GLOBAL_BUDGET:-}
+      CFAP_APPROVAL_TIMEOUT_SECONDS: ${CFAP_APPROVAL_TIMEOUT_SECONDS:-86400}
+      CFAP_COST_ALERT_EXECUTION: ${CFAP_COST_ALERT_EXECUTION:-}
+    volumes:
+      # 挂载仓库根目录供 python -m cfap.* 直接运行（只读源码；依赖装在镜像里）
+      - ..:/app:ro
+    extra_hosts:
+      # Linux 下让 host.docker.internal 指向宿主机（OpenMA 在宿主机 :8787）
+      - "host.docker.internal:host-gateway"
+    # 启动命令由 deploy/docker-entrypoint.sh 负责：
+    # migrate（幂等）→ dispatcher --adapter openma --openma-url ... 
+    # 并把 CFAP_OPENMA_AGENT / CFAP_OPENMA_ENV 显式转成 --openma-agent / --openma-env
+    networks:
+      - cfap-net
+
+  # ---------------------------------------------------------------------------
+  # 预留：Event Worker 容器（P5 暂未提供独立常驻 CLI，默认不启用，避免空跑）
+  # 启用方式：补齐 event_worker 常驻入口后取消注释，或由外部 CLI 调用
+  # `python -c "from cfap.event_worker import EventWorker; ..."`。
+  # ---------------------------------------------------------------------------
+  # cfap-event-worker:
+  #   image: ${CFAP_PYTHON_IMAGE:-python:3.12-slim}
+  #   restart: unless-stopped
+  #   working_dir: /app
+  #   depends_on:
+  #     cfap-postgres:
+  #       condition: service_healthy
+  #   volumes:
+  #     - ..:/app:ro
+  #   networks:
+  #     - cfap-net
+
+  # ---------------------------------------------------------------------------
+  # 外部依赖（不容器化，仅说明）：
+  # - OpenMA：本机 ~/opt/openma（Node 单进程 :8787），启动方式见
+  #   skills/openma-selfhost/SKILL.md；compose 通过 CFAP_OPENMA_CONTAINER_URL 连接。
+  # - Ollama：本机 :11434；由 OpenMA Model Card 的 base_url 指向，CFAP 不直接调用。
+  # - OpenSandbox：本机 :8095；供 OpenMA 沙箱执行使用，健康检查见 health.sh。
+  # ---------------------------------------------------------------------------
+
+volumes:
+  cfap_pgdata:
+    name: cfap-deploy_pgdata
+
+networks:
+  cfap-net:
+    driver: bridge

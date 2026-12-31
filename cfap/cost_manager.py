@@ -584,6 +584,15 @@ class CostManager:
                 raw.get("model_id"),
                 raw.get("reason"),
             )
+        if entry is not None:
+            logger.info(
+                "成本落账: usage_id=%s execution_id=%s task_id=%s amount=%s ledger_entry_id=%s",
+                usage_row.id,
+                execution.id,
+                execution.task_id,
+                entry.amount,
+                entry.id,
+            )
         return {"cost": cost, "ledger_entry": entry}
 
     def record_usage(self, usage) -> ModelUsage:
