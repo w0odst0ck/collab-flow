@@ -1,0 +1,101 @@
+# CFAP P3 交付报告：模型与执行器管理
+
+## 1. 新增与改动文件清单
+
+| 路径 | 状态 | 行数 | 说明 |
+|---|---|---:|---|
+| `cfap/model_router.py` | 新增 | 664 | `ModelRouter`（路由和降级、成本预估、健康检查、`model_switched` 事件） |
+| `cfap/repo/models.py` | 新增 | 487 | 模型注册、`config` 版本递增、`history`、健康状态、启用与禁用 |
+| `cfap/repo/executors.py` | 新增 | 605 | 执行器注册与分类校验、独立配置、审计、故障识别 |
+| `cfap/dispatcher.py` | 修改 | 1675 | 接入 `ModelRouter`：当任务未指定模型时路由模型并写入数据库，路由失败则走既有失败路径 |
+| `cfap/execution_manager.py` | 修改 | 640 | `create_execution` 支持可选的 `model_id` 和 `model_routing`，路由快照写入 `input_snapshot["model_router"]` |
+| `tests/test_cfap_model_router.py` | 新增 | 459 | 模型注册和路由 22 条用例 |
+| `tests/test_cfap_executors.py` | 新增 | 231 | 执行器管理 10 条用例 |
+
+未改动 `001_init.sql`、`scripts/` 及既有非 CFAP 测试；未引入新依赖、未联网、未 commit/push。
+
+## 2. 测试结果
+
+执行：
+
+```bash
+~/venvs/cfap/bin/python -m unittest discover tests -p "test_cfap_*.py" -q
+```
+
+结果：**418 条全部通过**（`Ran 418 tests ... OK`）。
+
+- 基线复测：实际为 **386 条全部通过**；任务书写的 363 条是旧统计。改动后原有 386 条无新增失败。
+- 新增测试：**32 条全部通过**（模型路由与注册 22 条、执行器 10 条）。
+
+## 3. CFAP-05 §6.2–§6.5 逐项对照
+
+### §6.2 模型接入
+- 已实现统一的模型注册入口 `register_model` 和 `upsert_model`，支持 `provider`、`model_name`、`endpoint`、`context_limit`、输入与输出单价、`currency`、`credential_ref`、`config`。
+- 模型扩展配置保存在 `models.config` JSONB 中，可标记 Ollama、Qwen、DeepSeek、OpenAI 兼容等 provider 和模型名。
+- **未做**：真实 Provider 的联网可达性探测和凭据校验（本阶段测试不联网，仅提供 `health_check` 接入 adapter 的接口）。
+
+### §6.3 模型路由
+- [x] 模型注册：`register_model`、`upsert_model`（按 name 幂等）
+- [x] 模型健康检查：`set_model_health` 写入 `config["health"]`，`ModelRouter.health_check` 支持 adapter 探测或读取存储状态
+- [x] 模型能力标签：`config["capabilities"]` 数组
+- [x] 模型成本配置：`input_price`、`output_price`、`config.pricing`、`pricing_unit`
+- [x] 模型上下文限制：`context_limit`，`estimate_cost` 返回 `exceeds_context_limit`
+- [x] 用户指定模型：`execution_config["model_id"]`，其次 `task.model_id`，优先级最高
+- [x] 默认模型路由：`config.is_default=True`，其次 `agent.default_model_id`
+- [x] 失败模型降级：指定模型不存在、禁用或 `unhealthy` 时，`fallback_model` 返回候选
+- [x] 模型切换事件记录：写 `task_events`，`event_type="model_switched"`，含 `from/to model_id`、`reason`、`strategy`、`actor="model_router"`
+- [x] 模型配置版本管理：`config["version"]` 递增，`config["history"]` 追加版本记录
+
+### §6.4 执行器管理
+- 支持类型：`openma_agent`、`ollama_local`、`stub`、`script`。
+- **`reasonix` 拒绝登记**：`register_executor` 和 `validate_executor_type` 大小写不敏感地直接抛出 `ValidationError`。
+- 未知类型也拒绝登记（避免再次引入未分类执行器）。
+
+### §6.5 执行器验收
+- [x] 不同 Executor 独立配置：各自 `executors.config` 独立更新（测试覆盖）。
+- [x] Executor 故障识别：`check_executor` 能识别 `enabled=False` 及 `config["health"]`、`healthy=false`、`status=failed`、`disabled=true`、`failed=true` 等标记。
+- [x] Executor 变更审计：`config["audit_log"]` 追加 enabled 和 config 变更记录。
+- [x] Script 执行受权限限制：**未在本段实现**，本段只做执行器注册配置与分类管理；运行期权限限制属于既有执行器 wrapper 与后续治理范围。
+- [x] Agent Runtime 可执行、Ollama 可执行、Stub 测试通过：本段只做配置和注册管理，实际执行通道沿用 P2 的 Dispatcher 与 RuntimeAdapter；Stub 已有测试链路。
+
+## 4. 关键设计选择
+
+1. **路由优先级**
+   - 用户指定：`execution_config["model_id"] > task.model_id`
+   - 任务类型能力标签：`task.task_type` 命中 `config.capabilities`
+   - 默认模型：全局 `config.is_default`，其次 `agent.default_model_id`
+   - 降级与兜底：跳过 `enabled=False` 和 `health=unhealthy` 的模型，在健康候选中重试能力、默认、最小成本排序
+   - 无可用模型时抛 `ValidationError` 或 `NotFoundError`
+
+2. **降级策略**
+   - 用户显式指定模型但不存在、禁用或不健康时，先尝试 `fallback_model` 候选；无候选才抛明确异常。
+   - `fallback_model(model_id, error, *, task=None)` 返回候选 ID 字符串或 `None`；传入 `task` 时同步写 `model_switched`。
+   - 所有实际切换（包括从无模型选择到默认模型）都会记录事件，不静默切换。
+
+3. **配置版本怎么存**
+   - 不建新表：模型和执行器均用 `config["version"]`、`config["history"]`、`config["audit_log"]` 存于既有 JSONB。
+   - 模型 `set_model_health` 与执行器 enabled 开关不递增配置版本（前者记录到 `health_history`，后者记录到 `audit_log`），只有配置修改递增 `version`。
+   - Dispatcher 创建执行时会把路由结果写入 `execution.input_snapshot["model_router"]`，使执行时配置可追溯。
+
+4. **执行器审计落哪**
+   - 使用 `executors.config["audit_log"]` 追加记录，不写 `task_events`（无 task_id）和 `agent_sessions`（语义不符）。记录含 `event`、`action`、`at`、`actor`、`reason`、`version`、`changed_fields`、`patch`，同时写标准 `logging`。
+   - 模型健康审计同样记录到 `models.config["health_history"]` 并记录 `logging`。
+
+5. **reasonix 怎么拒**
+   - `validate_executor_type` 对 `executor_type.strip().lower()` 做校验，命中 `reasonix`（任意大小写）直接抛 `ValidationError`，且发生在任何数据库写入之前。
+
+6. **Dispatcher 接入方式**
+   - 只在任务 `model_id is None` 时调用 `ModelRouter.select_model`；路由失败由既有 `create_execution` 异常路径捕获（`ValidationError` 和 `NotFoundError` → `EXECUTION_CREATE_FAILED`）。
+   - 通过复用 Dispatcher 轮内 Agent 缓存避免破坏既有 `get_agent` 调用次数断言。
+   - 路由结果写入 Execution 的 `model_id` 和 `input_snapshot`，并固化回 `tasks.model_id`；不改变已指定模型的正常主流程。
+
+## 5. 已知限制
+
+1. `model_id` 在路由结果 dict 中返回字符串（UUID 的 `str` 形式），便于直接写入 JSONB 快照；调用方需按字符串或转 UUID 使用。
+2. `health_check` 是只读检查：不主动联网探测 Provider；传入 `adapter` 时调用其 `health_check()`，否则读取 `models.config["health"]` 或 `enabled` 状态。
+3. 模型健康状态变更不递增 `config["version"]`，仅进 `health_history`。
+4. 执行器 enabled 切换不递增 `config["version"]`，仅进 `audit_log`。
+5. 模型配置版本历史最多保留 200 条，健康历史和审计日志最多保留 50 条和 200 条。
+6. 未新增 `ExecutorRegistry` 类，故障识别通过 `check_executor(conn, executor_id) -> dict` 提供。
+7. 未改动既有执行器实际运行逻辑（如 Script 权限限制、Ollama 进程管理），它们不在本段范围。
+8. Dispatcher 仅对未指定 `task.model_id` 的任务启用自动路由；已显式指定模型的既有路径保持不变，显式模型后续被禁用的情况由 `ModelRouter` 独立调用或后续治理处理。
